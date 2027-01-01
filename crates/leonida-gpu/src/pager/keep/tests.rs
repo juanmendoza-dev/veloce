@@ -1411,3 +1411,90 @@ fn a_load_refused_its_last_small_page_for_seconds_gets_it() {
     change::frame_begins();
     drop(arena);
 }
+
+/// The pool is far past the 128 MB it may always go over its choice and the card a little past the layer's target, as a
+/// 6 GB card was for minutes in play: a load stays refused, however long it waits. With `LEONIDA_STREAM_WAITED_CARD` it
+/// gets in after ten seconds, while the card's budget holds it.
+#[test]
+fn a_load_stuck_in_play_past_the_cards_target_gets_in_with_the_switch_alone() {
+    use super::super::waited::tests::{card_is, have_waited_long, let_in_and_past, start_over, waiting};
+    const MB: u64 = 1 << 20;
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let page = PAGE as u64;
+    let arena = TestArena::open(64, 1_952 * MB);
+    let (used, target, budget) = (4_111 * MB, 4_044 * MB, 4_313 * MB);
+    let mut prop = single_virtual_map(2 * page);
+    TEST_USED.store(1_952 * MB, Relaxed);
+    // SAFETY: a single-chunk map in the test arena.
+    unsafe {
+        start_over(1_725 * MB, 3_977 * MB);
+        card_is(Some(([used, target, budget], false)));
+        assert!(!alloc_map(prop.as_mut_ptr()));
+        (0..1_800).for_each(|_| have_waited_long());
+        assert!(!alloc_map(prop.as_mut_ptr()), "an hour, without the switch");
+        assert_eq!((TEST_BUDGET.load(Relaxed), waiting()), (1_952 * MB, 1));
+
+        start_over(1_725 * MB, 3_977 * MB);
+        card_is(Some(([used, target, budget], true)));
+        assert!(!alloc_map(prop.as_mut_ptr()));
+        (0..4).for_each(|_| have_waited_long());
+        assert!(!alloc_map(prop.as_mut_ptr()), "eight seconds");
+        have_waited_long();
+        card_is(Some(([budget - page, target, budget], true)));
+        assert!(!alloc_map(prop.as_mut_ptr()), "the card's budget does not hold it");
+        assert_eq!((let_in_and_past(), waiting()), ([0, 0], 1));
+        card_is(Some(([used, target, budget], true)));
+        assert!(alloc_map(prop.as_mut_ptr()), "ten seconds");
+        assert_eq!((let_in_and_past(), waiting()), ([1, 1], 0));
+        free_map(prop.as_mut_ptr());
+
+        // Under the target it gets in as without the switch, and is not counted as past it.
+        TEST_BUDGET.store(1_952 * MB, Relaxed);
+        card_is(Some(([target - 100 * MB, target, budget], true)));
+        assert!(!alloc_map(prop.as_mut_ptr()));
+        have_waited_long();
+        assert!(alloc_map(prop.as_mut_ptr()));
+        assert_eq!(let_in_and_past(), [2, 1]);
+        free_map(prop.as_mut_ptr());
+    }
+    card_is(None);
+    start_over(0, 0);
+    drop(arena);
+}
+
+/// The card shows what was let in some frames later, so that it is counted on it meanwhile, by the second. Past the target
+/// it counts though that second has just ended: else the room under the card's budget were given out twice.
+#[test]
+fn the_room_past_the_cards_target_is_given_out_once() {
+    use super::super::waited::tests::{card_is, have_waited_long, let_in_and_past, seconds_pass, start_over};
+    const MB: u64 = 1 << 20;
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let page = PAGE as u64;
+    let arena = TestArena::open(64, 1_952 * MB);
+    let (target, budget) = (4_044 * MB, 4_313 * MB);
+    let card_has = |left: u64| card_is(Some(([budget - left * page, target, budget], true)));
+    let (mut prop, mut wall) = (single_virtual_map(2 * page), single_virtual_map(3 * page));
+    TEST_USED.store(1_952 * MB, Relaxed);
+    start_over(1_725 * MB, 3_977 * MB);
+    // SAFETY: single-chunk maps in the test arena.
+    unsafe {
+        card_has(4);
+        assert!(!alloc_map(prop.as_mut_ptr()) && !alloc_map(wall.as_mut_ptr()));
+        (0..5).for_each(|_| have_waited_long());
+        assert!(alloc_map(prop.as_mut_ptr()));
+        assert!(!alloc_map(wall.as_mut_ptr()), "in the same second");
+        seconds_pass(1);
+        assert!(!alloc_map(wall.as_mut_ptr()), "the next has begun, the card does not show it yet");
+        seconds_pass(2);
+        card_has(2);
+        assert!(!alloc_map(wall.as_mut_ptr()), "the card shows it");
+        card_has(3);
+        assert!(alloc_map(wall.as_mut_ptr()));
+        assert_eq!(let_in_and_past(), [2, 2]);
+        free_map(wall.as_mut_ptr());
+        free_map(prop.as_mut_ptr());
+    }
+    card_is(None);
+    start_over(0, 0);
+    drop(arena);
+}

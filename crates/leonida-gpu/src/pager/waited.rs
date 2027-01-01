@@ -22,6 +22,14 @@
 //! [`LONGER_MS`] up to the card's whole budget. In play the RAM holds a load back for [`LONGER_MS`] at most, and what
 //! comes in that way stays within [`IN_PLAY`] over the budget.
 //!
+//! **A card past its target in play.** On a card of 6 GB that sat 15 to 77 MB past the layer's target for minutes, with
+//! the pool 227 MB over its choice, 394 loads of 212 MB in all stayed refused, the longest for 127 s: past [`ALWAYS`] only
+//! a card under its target lets one in. With `LEONIDA_STREAM_WAITED_CARD=1` (off) one that has waited [`LONGER_MS`] in play
+//! has the card's budget to go by, as on a loading screen ([`past_target`]). The bound is the card's and not the pool's: a
+//! budget that rises with every load let in would bound nothing. Only on a card whose budget is less than the system's by
+//! a margin (`crate::cardmem`): on any other, Windows would move what goes past it to the PC's memory. What the card's
+//! budget does not hold stays refused.
+//!
 //! As the title gives memory back the budget follows its use down again to where it was (`super::change`, or the elastic budget's
 //! own steps). Nothing is lowered or left out for it, and a pool that refuses nothing for that long never sees it.
 //!
@@ -63,6 +71,20 @@ const STILL_EVERY_MS: u64 = 60_000;
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_STREAM_WAITED"))
+}
+
+/// `LEONIDA_STREAM_WAITED_CARD`; the log says which once a budget was lowered ([`budget_is`]).
+fn card_budget_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && leonida_core::switch::on("LEONIDA_STREAM_WAITED_CARD");
+        tracing::info!(
+            on,
+            "streamed memory: a load asked for in vain for 10 s in play may take a card with a margin \
+             (LEONIDA_VRAM_MARGIN_MB) past the layer's target, up to its budget (LEONIDA_STREAM_WAITED_CARD)"
+        );
+        on
+    })
 }
 
 /// Why a load was refused last.
@@ -121,6 +143,8 @@ struct LetIn {
     longest_ms: u64,
     from: u64,
     to: u64,
+    /// Those of them that [`past_target`] let in, and their bytes.
+    past: [u64; 2],
 }
 
 /// The loads asked for in vain for [`LONG_MS`] and more, then not at all for [`PAUSE_MS`]: how many, their bytes and the
@@ -152,6 +176,8 @@ pub(super) struct Waits {
     given_up_said: Option<u64>,
     /// The bytes let in since the time beside them ([`Waits::lately`]).
     lately: (u64, u64),
+    /// Those of the second before it, which the card may not show yet either ([`past_target`]).
+    before: u64,
     said: Option<u64>,
     still_said: Option<u64>,
 }
@@ -200,7 +226,9 @@ impl Waits {
 
     /// The bytes let in in the second going on at `now`.
     fn lately(&mut self, now: u64) -> u64 {
-        if now.saturating_sub(self.lately.0) >= 1_000 {
+        let since = now.saturating_sub(self.lately.0);
+        if since >= 1_000 {
+            self.before = if since < 2_000 { self.lately.1 } else { 0 };
             self.lately = (now, 0);
         }
         self.lately.1
@@ -276,6 +304,9 @@ static CHOSEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(super) fn budget_is(pool: u64, own: u64) {
     CHOSEN[0].store(pool, Relaxed);
     CHOSEN[1].store(own, Relaxed);
+    if pool != 0 {
+        card_budget_on();
+    }
 }
 
 /// The budget that lets a load of `total` bytes (the title's estimate) in beside the `used` ones, for one that has
@@ -321,17 +352,39 @@ fn room(waited: u64, bytes: u64, over: u64, now: Now) -> bool {
     ram && used.saturating_add(bytes) <= most
 }
 
-/// [`room`] now.
-fn has_room(waited: u64, bytes: u64, over: u64) -> bool {
-    crate::cardmem::figures_last().is_some_and(|f| {
-        let now = Now {
-            short: crate::ram::short(),
-            commit_left: crate::ram::commit_left(),
-            play: crate::pipeline::in_play(),
-            card: [f.used, f.target(), f.budget],
-        };
-        room(waited, bytes, over, now)
-    })
+/// Whether there is room for a load in play that [`room`] refuses for the card's target alone: one that has waited
+/// [`LONGER_MS`] goes by the card's budget.
+fn past_target(waited: u64, bytes: u64, over: u64, now: Now) -> bool {
+    let [used, _, budget] = now.card;
+    let card = [used, budget, budget];
+    now.play && waited >= LONGER_MS && room(waited, bytes, over, Now { card, ..now })
+}
+
+/// The PC and the card now, and whether a load may go past the card's target in play ([`past_target`]).
+fn there() -> Option<(Now, bool)> {
+    #[cfg(test)]
+    if let Some(there) = *tests::THERE.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(there);
+    }
+    let f = crate::cardmem::figures_last()?;
+    let now = Now {
+        short: crate::ram::short(),
+        commit_left: crate::ram::commit_left(),
+        play: crate::pipeline::in_play(),
+        card: [f.used, f.target(), f.budget],
+    };
+    Some((now, f.margin != 0 && card_budget_on()))
+}
+
+/// Whether there is [`room`] now, and whether by [`past_target`] alone, which counts the bytes let in `before` too.
+fn has_room(waited: u64, bytes: u64, before: u64, over: u64) -> [bool; 2] {
+    let Some((now, past)) = there() else {
+        return [false; 2];
+    };
+    if room(waited, bytes, over, now) {
+        return [true, false];
+    }
+    [past && past_target(waited, bytes.saturating_add(before), over, now); 2]
 }
 
 /// `load`, of `total` bytes by the title's estimate, does not fit the budget (under the title's lock `t`): whether it
@@ -347,9 +400,14 @@ pub(super) fn let_in(t: &Locked, load: Load, total: u64) -> bool {
     }
     let (budget, bounds) = (t.budget(), [0, 1].map(|i| CHOSEN[i].load(Relaxed)));
     // The card shows what was let in some frames later: that of the last second is counted on it again.
-    let lately = waits.lately(now);
+    let (lately, before) = (waits.lately(now), waits.before);
     let over = t.used().saturating_add(total).saturating_sub(bounds[0]);
-    let room = || has_room(waited, total.saturating_add(lately), over);
+    let mut past = false;
+    let room = || {
+        let [there, by_budget] = has_room(waited, total.saturating_add(lately), before, over);
+        past = by_budget;
+        there
+    };
     let Some(next) = raised([t.used(), total], bounds, waited, room).filter(|&next| next > budget)
     else {
         return false;
@@ -365,6 +423,9 @@ pub(super) fn let_in(t: &Locked, load: Load, total: u64) -> bool {
     l.bytes = l.bytes.saturating_add(total);
     l.longest_ms = l.longest_ms.max(waited);
     l.to = next;
+    if past {
+        l.past = [l.past[0] + 1, l.past[1].saturating_add(total)];
+    }
     true
 }
 
@@ -438,9 +499,19 @@ fn loads(n: u64) -> String {
 }
 
 fn let_in_words(l: LetIn) -> String {
+    let past = match l.past {
+        [0, _] => String::new(),
+        [n, bytes] => format!(
+            "; of them {} of {:.1} MB after {} s in play, past the layer's target for the card and within its budget \
+             (LEONIDA_STREAM_WAITED_CARD)",
+            loads(n),
+            mb(bytes),
+            LONGER_MS / 1_000,
+        ),
+    };
     format!(
         "streamed memory: {} of {:.1} MB in all, asked for in vain for {} s and more ({:.1} s the longest), let in over the \
-         budget, raised from {} to {} MB for it until the title gives that back (LEONIDA_STREAM_WAITED)",
+         budget, raised from {} to {} MB for it until the title gives that back (LEONIDA_STREAM_WAITED){past}",
         loads(l.loads),
         mb(l.bytes),
         LONG_MS / 1_000,
@@ -534,6 +605,37 @@ pub(super) mod tests {
         for wait in waits.iter_mut().flat_map(|waits| waits.held.values_mut()) {
             wait.since -= LONG_MS;
         }
+    }
+
+    /// What [`there`] says instead of the host's figures.
+    pub(super) static THERE: Mutex<Option<(Now, bool)>> = Mutex::new(None);
+
+    /// In play on a PC with memory to spare: the card's use, target and budget, and whether a load may go past the target;
+    /// `None`: the host's figures again.
+    pub(crate) fn card_is(card: Option<([u64; 3], bool)>) {
+        *THERE.lock().unwrap_or_else(|e| e.into_inner()) = card.map(|(card, past)| {
+            let now = Now {
+                short: false,
+                commit_left: true,
+                play: true,
+                card,
+            };
+            (now, past)
+        });
+    }
+
+    /// As if the second what was let in is counted by had begun `seconds` earlier.
+    pub(crate) fn seconds_pass(seconds: u64) {
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.as_mut().expect("something waits").lately.0 -= seconds * 1_000;
+    }
+
+    /// The loads let in since the last line, and those of them past the card's target.
+    pub(crate) fn let_in_and_past() -> [u64; 2] {
+        let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits
+            .as_ref()
+            .map_or([0; 2], |waits| [waits.let_in.loads, waits.let_in.past[0]])
     }
 
     pub(crate) fn waiting() -> usize {
@@ -681,6 +783,10 @@ pub(super) mod tests {
         assert!(!room(LONGER_MS - 1, load, over, full(loading)) && room(LONGER_MS, load, over, full(loading)));
         assert!(!room(60_000, load, over, full(play)));
         assert!(!room(60_000, 400 * MB, over, full(loading)), "never past the budget");
+        // Nor with `LEONIDA_STREAM_WAITED_CARD`, with which play may too; what the RAM allows stays as it is.
+        let past = |waited, bytes, over| past_target(waited, bytes, over, full(play));
+        assert!(!past(LONGER_MS - 1, load, over) && past(LONGER_MS, load, over) && !past(60_000, 400 * MB, over));
+        assert!(past(60_000, load, IN_PLAY) && !past(60_000, load, IN_PLAY + 1));
     }
 
     #[test]
@@ -742,6 +848,7 @@ pub(super) mod tests {
             longest_ms: 2_300,
             from: 2_000 * MB,
             to: 2_005 * MB,
+            past: [1, 3 * MB],
         };
         for now in (11_000..=19_500).step_by(500) {
             waits.refused(gun, Why::Budget, now);
@@ -753,9 +860,15 @@ pub(super) mod tests {
         assert!(
             line.contains("2 loads of 5.0 MB")
                 && line.contains("2.3 s the longest")
-                && line.contains("from 2000 to 2005 MB"),
+                && line.contains("from 2000 to 2005 MB")
+                && line.contains("of them 1 load of 3.0 MB after 10 s in play"),
             "{line}"
         );
+        let line = let_in_words(LetIn {
+            past: [0; 2],
+            ..let_in
+        });
+        assert!(line.ends_with("(LEONIDA_STREAM_WAITED)"), "{line}");
         assert_eq!(waits.let_in, LetIn::default(), "once");
     }
 }
