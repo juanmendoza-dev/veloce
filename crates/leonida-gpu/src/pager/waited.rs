@@ -29,7 +29,8 @@
 //! alone, not by where its map lies: two loads of one shape count as one, and the first to ask again is let in.
 //!
 //! **The log** ([`line`]) says what was let in and how long it had waited, and what is still refused, for how long and
-//! why: the figures a report of something that never comes must have.
+//! why: the figures a report of something that never comes must have. What the title stopped asking for without having
+//! had it ([`GivenUp`]) is said too: a thing that stays missing though no load is refused any more.
 
 use std::collections::HashMap;
 
@@ -122,11 +123,33 @@ struct LetIn {
     to: u64,
 }
 
+/// The loads asked for in vain for [`LONG_MS`] and more, then not at all for [`PAUSE_MS`]: how many, their bytes and the
+/// longest wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GivenUp {
+    loads: u64,
+    bytes: u64,
+    longest_ms: u64,
+}
+
+impl GivenUp {
+    fn note(&mut self, w: &Wait) {
+        let waited = w.last.saturating_sub(w.since);
+        if waited >= LONG_MS {
+            self.loads += 1;
+            self.bytes = self.bytes.saturating_add(w.load.bytes);
+            self.longest_ms = self.longest_ms.max(waited);
+        }
+    }
+}
+
 /// The loads refused and not served since, by their shape.
 #[derive(Default)]
 pub(super) struct Waits {
     held: HashMap<u64, Wait>,
     let_in: LetIn,
+    given_up: GivenUp,
+    given_up_said: Option<u64>,
     /// The bytes let in since the time beside them ([`Waits::lately`]).
     lately: (u64, u64),
     said: Option<u64>,
@@ -138,6 +161,7 @@ impl Waits {
     fn refused(&mut self, load: Load, why: Why, now: u64) -> u64 {
         if let Some(w) = self.held.get_mut(&load.shape) {
             if now.saturating_sub(w.last) > PAUSE_MS {
+                self.given_up.note(w);
                 (w.since, w.asks) = (now, 0);
             }
             (w.last, w.why) = (now, why);
@@ -145,8 +169,7 @@ impl Waits {
             return now - w.since;
         }
         if self.held.len() >= MOST {
-            self.held
-                .retain(|_, w| now.saturating_sub(w.last) <= PAUSE_MS);
+            self.forget(now);
         }
         if self.held.len() < MOST {
             self.held.insert(
@@ -161,6 +184,18 @@ impl Waits {
             );
         }
         0
+    }
+
+    /// What the title has not asked for since [`PAUSE_MS`] before `now` is kept no longer.
+    fn forget(&mut self, now: u64) {
+        let given_up = &mut self.given_up;
+        self.held.retain(|_, w| {
+            let asked = now.saturating_sub(w.last) <= PAUSE_MS;
+            if !asked {
+                given_up.note(w);
+            }
+            asked
+        });
     }
 
     /// The bytes let in in the second going on at `now`.
@@ -197,8 +232,7 @@ impl Waits {
     /// loads still refused.
     fn say(&mut self, now: u64) -> Option<(LetIn, Option<(usize, u64, Wait)>)> {
         // What the title gave up asking for is forgotten here at the latest.
-        self.held
-            .retain(|_, w| now.saturating_sub(w.last) <= PAUSE_MS);
+        self.forget(now);
         let over =
             |said: Option<u64>, every: u64| said.is_none_or(|at| now.saturating_sub(at) >= every);
         if self.held.is_empty() && self.let_in == LetIn::default()
@@ -217,6 +251,16 @@ impl Waits {
             self.still_said = Some(now);
         }
         Some((std::mem::take(&mut self.let_in), still))
+    }
+
+    /// What was given up since this last said so, at most every [`SAID_EVERY_MS`].
+    fn say_given_up(&mut self, now: u64) -> Option<GivenUp> {
+        let lately = |at: u64| now.saturating_sub(at) < SAID_EVERY_MS;
+        if self.given_up.loads == 0 || self.given_up_said.is_some_and(lately) {
+            return None;
+        }
+        self.given_up_said = Some(now);
+        Some(std::mem::take(&mut self.given_up))
     }
 }
 
@@ -348,11 +392,14 @@ pub(super) fn served(load: impl FnOnce() -> Load) {
 /// The log's line (module comment), from the allocator's frame line.
 pub(super) fn line() {
     let now = now_ms();
-    let said = WAITS
+    let (said, given_up) = WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
-        .and_then(|w| w.say(now));
+        .map_or((None, None), |w| (w.say(now), w.say_given_up(now)));
+    if let Some(given_up) = given_up {
+        tracing::info!("{}", given_up_words(given_up));
+    }
     let Some((let_in, still)) = said else { return };
     let (used, budget) = title_use();
     let card = crate::cardmem::figures_last().map(|f| [f.used, f.target()]);
@@ -400,6 +447,17 @@ fn let_in_words(l: LetIn) -> String {
         l.longest_ms as f64 / 1e3,
         l.from >> 20,
         l.to >> 20,
+    )
+}
+
+fn given_up_words(g: GivenUp) -> String {
+    format!(
+        "streamed memory: given up, {} of {:.1} MB in all: asked for in vain for {} s and more ({:.1} s the longest), then \
+         not at all for over a second; what they were for may be missing, unless they were asked for again since",
+        loads(g.loads),
+        mb(g.bytes),
+        LONG_MS / 1_000,
+        g.longest_ms as f64 / 1e3,
     )
 }
 
@@ -523,6 +581,56 @@ pub(super) mod tests {
         waits.refused(load(&[1 << 40]), Why::Budget, 1_500);
         assert_eq!(waits.held.len(), 2);
         assert_eq!(waits.refused(load(&[1]), Why::Budget, 1_600), 1_600);
+    }
+
+    #[test]
+    fn what_the_title_stops_asking_for_is_said_once_it_had_waited_long() {
+        let mut waits = Waits::default();
+        let (gun, wall, served) = (load(&[8 << 10, 3 * MB]), load(&[9 * MB]), load(&[2 * MB]));
+        for now in (0..=3_000).step_by(500) {
+            waits.refused(gun, Why::Budget, now);
+            waits.refused(served, Why::Budget, now);
+        }
+        // Refused for a moment alone, and one that came in the end: neither counts.
+        waits.refused(wall, Why::Budget, 3_000);
+        waits.served(served);
+        waits.say(4_000);
+        assert_eq!(waits.say_given_up(4_000), None, "still asked for");
+        waits.say(4_001);
+        let given_up = waits
+            .say_given_up(4_001)
+            .expect("not asked for in over a second");
+        assert_eq!(
+            given_up,
+            GivenUp {
+                loads: 1,
+                bytes: gun.bytes,
+                longest_ms: 3_000
+            }
+        );
+        assert!(waits.held.is_empty());
+        let line = given_up_words(given_up);
+        assert!(
+            line.contains("1 load of 3.0 MB")
+                && line.contains("3.0 s the longest")
+                && !line.contains("  "),
+            "{line}"
+        );
+        // Asked for anew after a pause: the wait before it was given up. Said ten seconds after the last time.
+        for now in [5_000, 5_900, 6_800, 7_700, 9_000] {
+            waits.refused(gun, Why::Budget, now);
+        }
+        assert_eq!(
+            waits.given_up,
+            GivenUp {
+                loads: 1,
+                bytes: gun.bytes,
+                longest_ms: 2_700
+            }
+        );
+        assert_eq!(waits.say_given_up(14_000), None);
+        assert!(waits.say_given_up(14_001).is_some());
+        assert_eq!(waits.say_given_up(30_000), None, "once");
     }
 
     #[test]
