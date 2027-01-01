@@ -439,6 +439,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        // The small cull's size, from the title's own up. In the block a 0 leaves nothing out: here it is off.
+        Target::Field {
+            kind: Kind::F32, ..
+        } => match text.trim() {
+            "0" | "off" => return None,
+            t => t.parse::<f64>().ok().filter(|v| (1.0..=4.0).contains(v)),
+        },
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -3209,6 +3216,49 @@ mod tests {
         for (value, wanted) in [(None, true), (Some(0.0), false), (Some(1.0), true), (Some(0.0), false), (None, true)] {
             super::ours(Target::FramePacer, value);
             assert_eq!(on(), wanted, "{value:?}");
+        }
+    }
+
+    /// What the title draws small things by, its own 1, after its first apply with the variable at `value`.
+    fn small_cull_with(value: Option<&str>) -> f64 {
+        const VAR: &str = "LEONIDA_TEST_SMALL_CULL";
+        let mut opts = options();
+        let small = at(&opts, "small_cull_threshold");
+        let s = Setting {
+            env: Some(VAR),
+            ..*opts[small].def
+        };
+        if let Some(value) = value {
+            // SAFETY: only the one test below reads or writes this variable.
+            unsafe { std::env::set_var(VAR, value) };
+        }
+        opts[small].env = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        applied(opts, &[("small_cull_threshold", 1.0)]).0[0]
+    }
+
+    /// Unset, `0` and `off` leave the title's own: a 0 written into the block would have it draw everything.
+    #[test]
+    fn the_small_cull_variable_raises_the_titles_own_and_0_leaves_it() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "small_cull_threshold")
+            .unwrap();
+        assert_eq!(def.env, Some("LEONIDA_SMALL_CULL"));
+        for value in [
+            None,
+            Some("0"),
+            Some("off"),
+            Some("0.5"),
+            Some("8"),
+            Some("NaN"),
+            Some("junk"),
+        ] {
+            assert_eq!(small_cull_with(value), 1.0, "{value:?}");
+        }
+        for (value, size) in [("1", 1.0), ("1.5", 1.5), (" 2 ", 2.0), ("4", 4.0)] {
+            assert_eq!(small_cull_with(Some(value)), size, "{value}");
         }
     }
 
