@@ -17,6 +17,11 @@ the laps and ends the title. `bench-out\<date>\report.txt` then has:
   preparation time, the presents' 95th and 99th percentiles and the longest present;
 - the errors and device losses in the log, and the LEONIDA_* variables of the run (no paths).
 
+A run that stops before its last lap (the title takes the player out of the vehicle or somewhere else, say) still
+writes what it measured and ends the title. Its `report.txt` has `INCOMPLETE` in its head, with why it stopped, and
+before each of the renderer's figures; the lap it was in is a comment, not a lap's line, and `Run-AutopilotAbba.ps1`
+leaves the run out.
+
 Compare runs on the same save, settings and laps. Keep the first run after a build or a cache wipe apart: it
 creates the pipelines.
 

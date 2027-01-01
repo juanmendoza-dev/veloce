@@ -69,6 +69,10 @@ $report = Join-Path $modDir 'benchmark-report.txt'
 $limit = if ([int]$cfg['max_minutes'] -gt 0) { [int]$cfg['max_minutes'] } else { 30 }
 while ((Running) -and ((Get-Date) - $started).TotalMinutes -lt $limit) { Start-Sleep 5 }
 if (Running) { "stopped after $limit min"; Running | Stop-Process -Force }
+# Driven to the end or not: every figure of a run that was not is marked, so that none is read as a result.
+$done = (Test-Path $report) -and -not (Select-String -Path $report -Pattern '^# INCOMPLETE' -Quiet)
+$mark = if ($done) { '' } else { 'INCOMPLETE: ' }
+$end = if ($done) { 'Benchmark: lap \d+ in' } else { 'Benchmark: lap \d+ in|Benchmark stopped' }
 
 # The report: the renderer's 5 s windows between the mod's first and last benchmark lines.
 $clean = Get-Content $log, "$log.out" -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", '' }
@@ -78,7 +82,7 @@ function At($l) {
     }
 }
 $from = $clean | Where-Object { $_ -match 'Benchmark start:' } | Select-Object -First 1 | ForEach-Object { At $_ }
-$to = $clean | Where-Object { $_ -match 'Benchmark: lap \d+ in' } | Select-Object -Last 1 | ForEach-Object { At $_ }
+$to = $clean | Where-Object { $_ -match $end } | Select-Object -Last 1 | ForEach-Object { At $_ }
 $fps = @(); $prep = @(); $p95 = @(); $p99 = @(); $longest = 0.0
 foreach ($l in $clean) {
     $t = At $l
@@ -104,13 +108,14 @@ $vars = Get-ChildItem env:LEONIDA_* | Where-Object {
 $summary = @(
     "# autopilot benchmark $stamp, leonida $build"
     "# settings: $(($vars | Sort-Object) -join ' ')"
+    $(if (-not $done) { '# INCOMPLETE RUN: the laps were not driven to the end, its figures are not a result' })
     ''
     $(if (Test-Path $report) { Get-Content $report } else { '# the mod wrote no report (the laps were not driven to the end)' })
     ''
     '# the renderer over the laps (5 s windows):'
     $(if ($fps.Count) {
-        'windows {0}, fps avg {1:N1}, fps 10th percentile {2:N1}, preparing median {3:N1} ms' -f $fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $prep)
-        'present times: 95th percentile median {0:N1} ms, 99th median {1:N1} ms, longest {2:N1} ms' -f (Median $p95), (Median $p99), $longest
+        $mark + 'windows {0}, fps avg {1:N1}, fps 10th percentile {2:N1}, preparing median {3:N1} ms' -f $fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $prep)
+        $mark + 'present times: 95th percentile median {0:N1} ms, 99th median {1:N1} ms, longest {2:N1} ms' -f (Median $p95), (Median $p99), $longest
     } else { 'no window between the benchmark start and its last lap' })
     "errors $errors, device lost $lost"
 )

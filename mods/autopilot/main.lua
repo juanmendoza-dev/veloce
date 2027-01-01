@@ -42,6 +42,12 @@ local GET_POSITION_BY_SIDE_OF_ROAD     = 0x737FF61BE90B904E  -- place, side, *pl
 local IS_GAMEPLAY_CAM_RENDERING        = 0xB7CB1BED799F158E  -- -> flag
 local IS_SCREEN_FADED_IN               = 0x0430B50DC8065BD9  -- -> flag
 local IS_PLAYER_SWITCH_IN_PROGRESS     = 0xAD6886E212DF34E0  -- -> flag
+-- What the title is doing to the player while the benchmark drives (see bench_state): all only read.
+local GET_CLOCK_HOURS                  = 0x3D4E6E6637D30DF7  -- -> hours
+local GET_CLOCK_MINUTES                = 0x47DC2440B1E9DDCE  -- -> minutes
+local GET_PLAYER_WANTED_LEVEL          = 0xF6740262543ACD06  -- ped -> stars
+local GET_ENTITY_HEALTH                = 0x158C3F087DC97878  -- entity -> health (0: dead)
+local IS_PLAYER_TELEPORT_ACTIVE        = 0x787C014AF7A11514  -- -> flag
 -- The benchmark's options (no_damages, infinite_fuel, no_npc).
 local SET_ENTITY_INVINCIBLE            = 0x3BD903475A3C78C9  -- entity, flag
 local SET_ENTITY_CAN_BE_DAMAGED        = 0x46F179E0F2F92ADD  -- entity, flag
@@ -90,6 +96,7 @@ local LINE_AGAIN = 160
 local LINE_LEAST = 80
 local TURN_FASTEST = 16
 local LINE_AWAY = 15         -- metres from the line beyond which the vehicle is not on it
+local MOVED = 200            -- metres from one look to the next that no drive covers: the title moved the player
 -- A vehicle still twice running at one place (SKIP_NEAR metres, |dx| + |dy|) on the circuit: asked again for the same place, the
 -- title's driver queues behind the same vehicle or light (seen at 27 fps on a 4070, never leaving 1.2 km). The
 -- place aimed at is moved SKIP_METRES further along the line, and the benchmark's report counts it. Nothing is
@@ -543,6 +550,18 @@ local function bench_watch(veh)
   })
 end
 
+-- Every look while the benchmark drives, and once as it stops early: what could take the player off the circuit.
+-- Logged when it changes (see answers).
+local state_said = nil
+local function bench_state()
+  if not me then return end
+  natives("state", {
+    { GET_CLOCK_HOURS }, { GET_CLOCK_MINUTES },
+    { GET_PLAYER_WANTED_LEVEL, me[1], me[2] }, { GET_ENTITY_HEALTH, me[1], me[2] },
+    { IS_GAMEPLAY_CAM_RENDERING }, { IS_SCREEN_FADED_IN }, { IS_PLAYER_SWITCH_IN_PROGRESS }, { IS_PLAYER_TELEPORT_ACTIVE },
+  })
+end
+
 -- Every frame while the benchmark runs (no_npc): the people. The title has no command known that stops it
 -- making them: its densities at 0 lower their number only in part (its own scripts set theirs every frame
 -- too), so what it has made within 150 m of the player (where it makes them: 300 m clears no more) is cleared
@@ -948,17 +967,26 @@ local function stats(ms)
   return { frames = #ms, seconds = total / 1000, avg_fps = 1000 / avg, low1_fps = 1000 / p99, worst_ms = sorted[#sorted] }
 end
 
-local function bench_report(done)
+local function bench_report(done, why)
   local out = {
     "# autopilot benchmark: laps of circuit.txt driven by the title's own driving AI",
     string.format("# vehicle %s, driving style %s, a lap of %.0f m", VEHICLES[vehicle_choice].name,
       STYLES[style].name, circuit.length),
-    string.format("%-8s %9s %8s %8s %8s %9s", "lap", "seconds", "frames", "avg fps", "1% low", "worst ms"),
   }
+  if not done then
+    out[#out + 1] = string.format("# INCOMPLETE, %d of %s laps driven: %s", #bench.laps, config.benchmark_laps, why)
+  end
+  out[#out + 1] = string.format("%-8s %9s %8s %8s %8s %9s", "lap", "seconds", "frames", "avg fps", "1% low", "worst ms")
   for i, s in ipairs(bench.laps) do
     out[#out + 1] = string.format("%-8d %9.1f %8d %8.1f %8.1f %9.1f", i, s.seconds, s.frames, s.avg_fps, s.low1_fps, s.worst_ms)
   end
-  if not done then out[#out + 1] = "# stopped before the last lap" end
+  -- A comment, not a lap's line: nothing that reads the laps takes it for one.
+  local part = not done and stats(bench.ms)
+  if part then
+    out[#out + 1] = string.format(
+      "# lap %d not finished: %.0f of %.0f m in %.1f s, %d frames, %.1f avg fps, %.1f 1%% low, %.1f worst ms",
+      bench.lap, line_along(), circuit.length, part.seconds, part.frames, part.avg_fps, part.low1_fps, part.worst_ms)
+  end
   local each = {}
   for i, s in ipairs(bench.laps) do each[i] = tostring(s.skips or 0) end
   out[#out + 1] = string.format("# skips: %d (by lap: %s; the place aimed at moved %d m ahead after %d stills at one place; no distance added)",
@@ -979,12 +1007,16 @@ end
 local function bench_stop(why, done)
   if not bench then return end
   bench_record()
-  if #bench.laps > 0 or (bench.skips or 0) > 0 then bench_report(done) end
+  bench_report(done, why)
+  if not done then
+    state_said = nil
+    bench_state()
+  end
   if bench.protected then bench_options(bench.protected, me, false, bench.protected) end
   if bench.no_npc then bench_population(false) end
   bench = nil
   if on then set_on(false, why) else tell(why) end
-  if done and config.benchmark_exit then leonida.exit(3) end
+  if config.benchmark_exit then leonida.exit(3) end
 end
 
 local function bench_start()
@@ -995,6 +1027,9 @@ local function bench_start()
   release(false)
   bench = { stage = "spawn", i = 1, t = 0, lap = 1, laps = {}, ms = {} }
   tank, ids = {}, {}   -- searched anew for each benchmark
+  state_said = nil
+  local x, y, z = leonida.player_position()
+  if x then say(string.format("Benchmark: the player was at %.1f %.1f %.1f before it", x, y, z)) end
   spawn = nil
   -- no_npc: the traffic off from now, and the start cleared over 100 m instead of 15 (what is there already).
   local start = circuit.start
@@ -1077,15 +1112,21 @@ local function bench_think()
     set_on(true)
     tell("Benchmark: lap 1 of " .. config.benchmark_laps)
   end
+  local x, y, z = leonida.player_position()
+  local now = leonida.time()
+  local moved = x and bench.seen and math.sqrt((x - bench.seen[1]) ^ 2 + (y - bench.seen[2]) ^ 2) or 0
+  if moved > MOVED then
+    bench_stop(string.format("Benchmark stopped: the title moved the player %.0f m, to %.1f %.1f %.1f", moved, x, y, z))
+    return "Off"
+  end
   if not vehicle then
     bench_stop("Benchmark stopped: out of the vehicle")
     return "Off"
   end
+  bench_state()
   bench_refuel(vehicle)
   bench_watch(vehicle)
   bench_away(bench_sweep_memory() or {})
-  local x, y = leonida.player_position()
-  local now = leonida.time()
   -- Where the vehicle is on the line.
   local lapped = x and line_find(x, y, LINE_AHEAD + 60)
   if x and config.benchmark_record then
@@ -1219,6 +1260,17 @@ local function answers()
           end
           natives("fix", { { SET_VEHICLE_FIXED, bench.protected[1], bench.protected[2] } })
         end
+      end
+    elseif what == "state" then
+      -- ("?": the title does not have that native.)
+      local function int(i) return batch[i] and batch[i][1] & 0xFFFFFFFF end
+      local function yes(i) return batch[i] and tostring((batch[i][1] & 0xFF) ~= 0) or "?" end
+      local health = int(4)
+      local state = string.format("wanted %s, dead %s, the game's camera %s, faded in %s, switch %s, teleport %s",
+        int(3) or "?", health and tostring(health == 0) or "?", yes(5), yes(6), yes(7), yes(8))
+      if state ~= state_said then
+        state_said = state
+        say(string.format("Benchmark state: %02d:%02d, health %s, %s", int(1) or 0, int(2) or 0, health or "?", state))
       end
     elseif what == "road" then
       road_found(batch)
