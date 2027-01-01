@@ -3,7 +3,7 @@
 //! An earlier port's by a contributor, with parts of an earlier port's; `NOTICE.md`). an earlier port's own renderer does not run it: its programs are as they were.
 //!
 //! Not all of it is exact. [`Module::lean_simplify_legacy_muls`] does not see an infinity a program reads from memory, nor one made more
-//! than some steps before the product, and float arithmetic is folded as `fast` lets it be. What it takes for granted of the host's lists
+//! than some steps before the product (but in the programs of `emit::whole_products`), and float arithmetic is folded as `fast` lets it be. What it takes for granted of the host's lists
 //! of views (`is_heap_view_offset`): a short address ends below `CONSTANTS_REACH`.
 //!
 //! Its methods begin with `lean_`, for `opt` has most of the same names. Left out: what it does for AMD, and its switches (each stands as
@@ -68,14 +68,23 @@ use crate::emit::shader::{
 mod forms;
 mod guarded;
 mod mesh;
+mod parts;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod waves_tests;
 
 const PROMOTED_SRV_BASE: u8 = 128;
 
 /// Lanes of the host's largest wave.
 fn host_lanes() -> u32 {
     if crate::emit::lower::host_uses_wave64() { 64 } else if crate::emit::lower::host_uses_wave32() { 32 } else { 0 }
+}
+
+/// On an AMD card a handle that says its place differs between the lanes keeps saying so: some say it for that card's compiler alone
+/// (`emit::set_radeon`, `emit::nonuniform_helper_on`), whatever is known of the place.
+fn keeps_places_apart() -> bool {
+    crate::emit::radeon().is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3857,7 +3866,8 @@ impl Module {
             };
             let ok_mask = |v: V| {
                 self.lean_int_k(v).is_some_and(|(bits, k)| {
-                    bits == 32 && (k == 0xFFFF_FFFC || k == 60 || k == 28)
+                    // (28 is a lane's quad among 32 lanes alone.)
+                    bits == 32 && (k == 0xFFFF_FFFC || k == 60 || k == 28 && host_lanes() <= 32)
                 })
             };
             (is_lane_idx(a) && ok_mask(b)) || (is_lane_idx(b) && ok_mask(a))
@@ -4103,6 +4113,11 @@ impl Module {
                 // (The shift left was this one's alone, or stays for its other readers.)
                 let Op::Bin(_, V::Inst(first), _) = self.insts[i as usize].op else { return None };
                 if !self.lean_only_reader(first) {
+                    return None;
+                }
+                // (Nor is a reader seen of what was found to be the same as that shift and is still to be put on it. The other cards' programs
+                // stay as they are, byte for byte.)
+                if crate::emit::radeon().is_some() || crate::emit::lean_parts() != 0 {
                     return None;
                 }
                 self.insts[first as usize].op = Op::Bin(Bin::LShr, value, by);
@@ -5634,6 +5649,7 @@ impl Module {
                     return Some(self.lean_k(ty, 32, u64::from((kx as u32).reverse_bits())));
                 }
                 if name == "dx.op.createHandleFromHeap"
+                    && !keeps_places_apart()
                     && let Some(&idx) = args.get(1)
                     && let Some(&nu) = args.get(3)
                     && self.lean_int_k(nu) == Some((1, 1))
@@ -10283,6 +10299,8 @@ impl Module {
     }
 
     fn lean_simplify_legacy_muls(&mut self) -> bool {
+        // (Then a factor is finite only where it is seen to be.)
+        let whole = crate::emit::whole_products();
         let reached = self.lean_reached();
         let mut protected = vec![false; self.insts.len()];
         let mut seeds: Vec<V> = Vec::new();
@@ -10455,8 +10473,8 @@ impl Module {
                     continue;
                 };
                 let bdepth = if nextgen_codegen() { 8 } else { 6 };
-                let a_fin = self.lean_bounded(a, bdepth).is_some() || !self.lean_may_be_non_finite(a, 4);
-                let b_fin = self.lean_bounded(b_op, bdepth).is_some() || !self.lean_may_be_non_finite(b_op, 4);
+                let is_finite = |v: V| self.lean_bounded(v, bdepth).is_some() || !whole && !self.lean_may_be_non_finite(v, 4);
+                let (a_fin, b_fin) = (is_finite(a), is_finite(b_op));
 
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.lean_op_of(cond)
                     && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
@@ -11680,6 +11698,7 @@ impl Module {
                 any_repl = true;
             } else if short == "createHandleFromHeap"
                 && !keep_nu[id]
+                && !keeps_places_apart()
                 && let Some(&idx) = args.get(1)
                 && let Some(&nu) = args.get(3)
                 && self.lean_int_k(nu) == Some((1, 1))
@@ -11689,6 +11708,7 @@ impl Module {
             } else if strict
                 && short == "createHandleFromBinding"
                 && !keep_nu[id]
+                && !keeps_places_apart()
                 && let Some(&idx) = args.get(2)
                 && let Some(&nu) = args.get(3)
                 && self.lean_int_k(nu) == Some((1, 1))

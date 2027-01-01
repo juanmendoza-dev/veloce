@@ -16,13 +16,21 @@
 //! ```text
 //! rounds n              how often, each time with other values (from the second half on with odd ones, see `edges`)
 //! dispatch x y z        groups; `target w h` for a pixel program; `again n`: how often in a row for the time
+//! front surface         a pixel program is handed what the game's surfaces are (`shaders/alike.hlsl`), not only where it stands
+//! first n               the first group in x, of a dispatch the renderer has cut in two
 //! root slot word value  a word of the title's root constants
 //! size what n | w h d   words of a buffer, or texels (and `mips what n`)
 //! kind what 2D|3D|2DA|cube|buf|raw   what a view a program finds itself is, with a `u` behind for whole numbers, `w` for one to write
 //! one what              one channel of 32 bits, not four (for comparing samplers)
+//! half what             four channels of 16 bits, not 32, as the game has most of its pictures: a card samples those faster
 //! edges what...         one word of 64 is nought, less than nothing, endless, not a number, tiny or huge in the odd rounds; `what@first-last` for only those words
 //! odd v...              the odd words are these instead
 //! sorted what           a list whose order is luck: compared as a set
+//! each [what...]        every view it reads counts, and of those it writes the ones named: with one after the other shown a word off, ours is to
+//!                       write something else
+//! rounded n...          these targets of a pixel program may end on other last bits: what is more than a step of the 16-bit number it is kept in counts
+//! idle what...          views the game's own reads and makes nothing of: shown wrong they may go unseen, if they do with the game's too
+//! wrong what word value what is shown wrong of one that has the number of a view in it: this word alone
 //! <what> [@first[+step[*count]]] [bits at width] f lo hi | u lo hi | log lo hi | one v... | = v... | seq first step
 //! | mod w by first | div w by first
 //! ```
@@ -44,10 +52,16 @@ use super::super::{rootsig, views};
 use super::*;
 
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alike_corner.dxil"));
+const SURFACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/alike_surface.dxil"));
 /// Where the views stand in the heap that no program looks for by number.
 const OURS: u32 = views::SYSTEM + 1000;
 /// Records of the tables' words a table of the title's has here.
 const TABLE: u32 = 1024;
+
+/// How often a program is timed at least.
+const TIMES: u32 = 256;
+/// How long the card works before.
+const WARM: std::time::Duration = std::time::Duration::from_secs(3);
 
 const ODD: [f32; 12] = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e-41, -1e-41, 3e38, -3e38, 1e-37, -1.0, 65504.0];
 
@@ -68,6 +82,7 @@ struct Thing {
     mips: u32,
     shift: u32,
     sorted: bool,
+    half: bool,
     edges: Vec<(usize, usize)>,
 }
 
@@ -76,7 +91,13 @@ struct Recipe {
     rounds: u64,
     dispatch: [u32; 3],
     target: [u32; 3],
+    surface: bool,
     again: u32,
+    first: u32,
+    /// The views it both reads and writes, where every view is to count.
+    each: Option<Vec<String>>,
+    idle: Vec<String>,
+    rounded: Vec<String>,
     root: BTreeMap<(u8, u32), u32>,
     odd: Vec<u32>,
     lines: Vec<Vec<String>>,
@@ -107,9 +128,14 @@ impl Recipe {
                 None => {}
                 Some("rounds") => r.rounds = n(1).into(),
                 Some("again") => r.again = n(1),
+                Some("first") => r.first = n(1),
+                Some("each") => r.each = Some(words[1..].to_vec()),
+                Some("idle") => r.idle = words[1..].to_vec(),
+                Some("rounded") => r.rounded = words[1..].iter().map(|n| format!("target {n}")).collect(),
                 Some("odd") => r.odd = words[1..].iter().map(|w| number(w)).collect(),
                 Some("dispatch") => r.dispatch = [n(1), n(2), n(3)],
                 Some("target") => r.target = [n(1), n(2), 1],
+                Some("front") => r.surface = words[1] == "surface",
                 Some("root") => drop(r.root.insert((n(1) as u8, n(2)), n(3))),
                 Some(_) => r.lines.push(words),
             }
@@ -119,7 +145,7 @@ impl Recipe {
 
     /// What the recipe says of `what` itself.
     fn thing(&self, what: &str, kind: Kind, whole: bool, written: bool, shift: u32) -> Thing {
-        let mut t = Thing { kind, whole, written, size: [0; 3], mips: 1, shift, sorted: false, edges: Vec::new() };
+        let mut t = Thing { kind, whole, written, size: [0; 3], mips: 1, shift, sorted: false, half: false, edges: Vec::new() };
         for w in self.lines.iter().filter(|w| w.get(1..).is_some_and(|of| of.iter().any(|w| w.split('@').next() == Some(what)))) {
             match w[0].as_str() {
                 "kind" => {
@@ -132,6 +158,7 @@ impl Recipe {
                 }
                 "one" => if let Kind::Texture { one, .. } = &mut t.kind { *one = true },
                 "sorted" => t.sorted = true,
+                "half" => t.half = true,
                 "edges" => t.edges.extend(w[1..].iter().filter(|w| w.split('@').next() == Some(what)).map(|w| match w.split_once('@') {
                     Some((_, at)) => at.split_once('-').map(|(a, b)| (number(a) as usize, number(b) as usize)).unwrap(),
                     None => (0, usize::MAX),
@@ -216,6 +243,11 @@ impl Thing {
         if let Kind::Texture { one: true, .. } = self.kind { 1 } else { 4 }
     }
 
+    /// Bytes of a texel.
+    fn texel(&self) -> usize {
+        if self.half { 8 } else { self.channels() * 4 }
+    }
+
     fn flat(&self) -> bool {
         !matches!(self.kind, Kind::Texture { dimension: 4, .. })
     }
@@ -239,6 +271,7 @@ impl Thing {
 
     fn format(&self) -> DXGI_FORMAT {
         match (self.kind, self.whole) {
+            _ if self.half => DXGI_FORMAT_R16G16B16A16_FLOAT,
             (Kind::Texture { one: true, .. }, false) => DXGI_FORMAT_R32_FLOAT,
             (Kind::Texture { one: true, .. }, true) => DXGI_FORMAT_R32_UINT,
             (_, false) => DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -288,7 +321,7 @@ fn rows(t: &Thing) -> (Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)>, u64)
     for _slice in 0..t.slices() {
         for mip in 0..t.mips {
             let size = t.level(mip);
-            let row = u64::from(size[0]) * t.channels() as u64 * 4;
+            let row = u64::from(size[0]) * t.texel() as u64;
             let pitch = row.next_multiple_of(256);
             let f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: t.format(), Width: size[0], Height: size[1], Depth: size[2], RowPitch: pitch as u32 } };
             made.push((f, size[1] * size[2], row));
@@ -311,8 +344,20 @@ fn copy(gpu: &Gpu, m: &Made, buffer: &ID3D12Resource, into: bool) {
     });
 }
 
+/// A number in 16 bits, cut off; what is too small for them is nought.
+fn half(v: f32) -> u16 {
+    let w = v.to_bits();
+    let (sign, e, m) = ((w >> 16 & 0x8000) as u16, (w >> 23 & 255) as i32 - 112, (w >> 13 & 1023) as u16);
+    sign | match e {
+        143 => 0x7c00 | m | u16::from(w & 0x7f_ffff != 0) << 9,
+        31.. => 0x7bff,
+        1.. => (e as u16) << 10 | m,
+        _ => 0,
+    }
+}
+
 fn put(gpu: &Gpu, m: &Made, words: &[u32]) {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = if m.thing.half { words.iter().flat_map(|w| half(f32::from_bits(*w)).to_le_bytes()).collect() } else { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
     if !m.thing.texture() {
         return gpu.write_buffer(&m.there, u64::from(m.thing.shift) * 4, &bytes);
     }
@@ -389,6 +434,9 @@ struct Stand<'a> {
     addresses: Vec<(u32, bool, usize)>,
     /// Root parameter and the place in the heap its table begins.
     tables: Vec<(u32, u32)>,
+    /// The samplers, and the same for them.
+    samplers: ID3D12DescriptorHeap,
+    sampler_tables: Vec<(u32, u32)>,
 }
 
 impl<'a> Stand<'a> {
@@ -406,7 +454,7 @@ impl<'a> Stand<'a> {
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: views::SLOTS, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap(),
             )
         };
-        let mut s = Self { gpu, recipe, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new() };
+        let mut s = Self { gpu, recipe, plan: built.plan, signature, heap, made: Vec::new(), targets: Vec::new(), target_views: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 8, ..Default::default() }) }.unwrap(), words: Vec::new(), addresses: Vec::new(), tables: Vec::new(), samplers: unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 256, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap(), sampler_tables: Vec::new() };
         let plan = s.plan.stages.last().unwrap().clone();
         let mut shifts = 0u32;
         let mut shift = |place: u8| {
@@ -423,7 +471,18 @@ impl<'a> Stand<'a> {
             s.stand(format!("t{}", own.register), Kind::Raw, false, false, by);
             s.addresses.push((r.param, false, s.made.len() - 1));
         }
-        assert!(plan.structures.is_empty() && plan.samplers.is_empty() && plan.root_srvs.is_empty() && plan.root_cbvs.is_empty() && plan.root_uavs.is_empty(), "nothing here makes these");
+        // (Each mixes the texels and the levels, so that a read at another level says something else; one in three as the engine has them for its upscaler.)
+        let mut there = 0;
+        for run in &plan.samplers {
+            s.sampler_tables.push((run.param, there));
+            for n in 0..run.count {
+                let desc = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP, MipLODBias: if n % 3 == 0 { -0.75 } else { 0.0 }, MaxAnisotropy: 1, MaxLOD: f32::MAX, ..Default::default() };
+                // SAFETY: a place in our own heap.
+                unsafe { device.CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.samplers.GetCPUDescriptorHandleForHeapStart().ptr + ((there + n) * device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) as usize }) };
+            }
+            there += run.count;
+        }
+        assert!(plan.structures.is_empty() && plan.root_srvs.is_empty() && plan.root_cbvs.is_empty() && plan.root_uavs.is_empty(), "nothing here makes these");
         let mut slot = OURS;
         // (The registers of a run rise by one.)
         let mut registers = b.srvs.iter();
@@ -466,7 +525,7 @@ impl<'a> Stand<'a> {
             }
         }
         for (n, list) in [&tables, &shift_list, &tables, &strides].into_iter().enumerate() {
-            let t = Thing { kind: Kind::Raw, whole: false, written: false, size: [list.len() as u32, 1, 1], mips: 1, shift: 0, sorted: false, edges: Vec::new() };
+            let t = Thing { kind: Kind::Raw, whole: false, written: false, size: [list.len() as u32, 1, 1], mips: 1, shift: 0, sorted: false, half: false, edges: Vec::new() };
             let m = Made { what: format!("system {n}"), there: make(device, &t), thing: t };
             put(gpu, &m, list);
             show(gpu, &m, s.place(views::SYSTEM + n as u32));
@@ -485,7 +544,8 @@ impl<'a> Stand<'a> {
                     Source::Table { slot, .. } => u32::from(slot) * TABLE * 32,
                     Source::QuadMask => 0b1011,
                     Source::RawShifts => shifts,
-                    Source::Zero | Source::Frames | Source::FirstGroupX | Source::Address { .. } | Source::Other(_) => 0,
+                    Source::FirstGroupX => recipe.first,
+                    Source::Zero | Source::Frames | Source::Address { .. } | Source::Other(_) => 0,
                 };
             }
         }
@@ -493,7 +553,7 @@ impl<'a> Stand<'a> {
             // SAFETY: targets of ours.
             unsafe {
                 for (n, target) in signature_targets(code).into_iter().enumerate() {
-                    let t = Thing { kind: Kind::Texture { dimension: 2, one: false }, whole: target, written: false, size: [recipe.target[0], recipe.target[1], 1], mips: 1, shift: 0, sorted: false, edges: Vec::new() };
+                    let t = Thing { kind: Kind::Texture { dimension: 2, one: false }, whole: target, written: false, size: [recipe.target[0], recipe.target[1], 1], mips: 1, shift: 0, sorted: false, half: false, edges: Vec::new() };
                     let format = t.format();
                     let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: t.size[0].into(), Height: t.size[1], DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
                     let mut there: Option<ID3D12Resource> = None;
@@ -539,7 +599,7 @@ impl<'a> Stand<'a> {
             } else {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
-                    VS: bytes(CORNER),
+                    VS: bytes(if self.recipe.surface { SURFACE } else { CORNER }),
                     PS: bytes(code),
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
@@ -559,11 +619,21 @@ impl<'a> Stand<'a> {
         made.unwrap()
     }
 
-    /// Runs it `again` times; the time of it all in milliseconds.
-    fn run(&self, pipeline: &ID3D12PipelineState, again: u32) -> f64 {
+    /// Fills `wrong` a word off, or as the recipe says.
+    fn show_wrong(&self, wrong: &Made, round: u64) {
+        let mut words = self.recipe.fill(&wrong.what, &wrong.thing, round);
+        match self.recipe.lines.iter().find(|w| w[0] == "wrong" && w[1] == wrong.what) {
+            Some(w) => words[number(&w[2]) as usize] = number(&w[3]),
+            None => words.rotate_left(1),
+        }
+        put(self.gpu, wrong, &words);
+    }
+
+    /// Runs it `again` times; the time of each in microseconds.
+    fn run(&self, pipeline: &ID3D12PipelineState, again: u32) -> Vec<f64> {
         let compute = self.targets.is_empty();
         let stage = self.plan.stages.last().unwrap();
-        let times = committed(&self.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        let times = committed(&self.gpu.device, D3D12_HEAP_TYPE_DEFAULT, 8 * u64::from(again + 1), D3D12_RESOURCE_FLAG_NONE);
         let address = |m: usize| {
             let m = &self.made[m];
             // SAFETY: a plain query.
@@ -572,10 +642,10 @@ impl<'a> Stand<'a> {
         // SAFETY: a list that runs to its end before anything goes.
         unsafe {
             let mut asked: Option<ID3D12QueryHeap> = None;
-            self.gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut asked).unwrap();
+            self.gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: again + 1, NodeMask: 0 }, &mut asked).unwrap();
             let asked = asked.unwrap();
             self.gpu.run(|l| {
-                l.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+                l.SetDescriptorHeaps(&[Some(self.heap.clone()), Some(self.samplers.clone())]);
                 if compute { l.SetComputeRootSignature(&self.signature) } else { l.SetGraphicsRootSignature(&self.signature) }
                 l.SetPipelineState(pipeline);
                 if let Some(w) = &stage.words {
@@ -595,6 +665,11 @@ impl<'a> Stand<'a> {
                     let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
                     if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
                 }
+                let step = u64::from(self.gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER));
+                for &(param, slot) in &self.sampler_tables {
+                    let at = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.samplers.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot) * step };
+                    if compute { l.SetComputeRootDescriptorTable(param, at) } else { l.SetGraphicsRootDescriptorTable(param, at) }
+                }
                 let written = self.made.iter().filter(|m| m.thing.written && m.thing.texture());
                 for m in written.clone() {
                     l.ResourceBarrier(&[turn(&m.there, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
@@ -611,7 +686,7 @@ impl<'a> Stand<'a> {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 }
                 l.EndQuery(&asked, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                for _ in 0..again {
+                for n in 0..again {
                     if compute {
                         let [x, y, z] = self.recipe.dispatch;
                         l.Dispatch(x, y, z);
@@ -620,9 +695,9 @@ impl<'a> Stand<'a> {
                     } else {
                         l.DrawInstanced(4, 16, 0, 0);
                     }
+                    l.EndQuery(&asked, D3D12_QUERY_TYPE_TIMESTAMP, n + 1);
                 }
-                l.EndQuery(&asked, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-                l.ResolveQueryData(&asked, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                l.ResolveQueryData(&asked, D3D12_QUERY_TYPE_TIMESTAMP, 0, again + 1, &times, 0);
                 for m in written {
                     l.ResourceBarrier(&[turn(&m.there, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
                 }
@@ -630,10 +705,32 @@ impl<'a> Stand<'a> {
                     l.ResourceBarrier(&[turn(&t.there, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)]);
                 }
             });
-            let read = self.gpu.read_buffer(&times, 0, 16);
-            let [from, to] = [0, 8].map(|at| u64::from_le_bytes(read[at..at + 8].try_into().unwrap()));
-            to.wrapping_sub(from) as f64 * 1000.0 / self.gpu.queue.GetTimestampFrequency().unwrap() as f64
+            let read = self.gpu.read_buffer(&times, 0, 8 * u64::from(again + 1));
+            let at: Vec<u64> = read.as_chunks::<8>().0.iter().map(|t| u64::from_le_bytes(*t)).collect();
+            let second = self.gpu.queue.GetTimestampFrequency().unwrap() as f64;
+            at.windows(2).map(|t| t[1].wrapping_sub(t[0]) as f64 * 1e6 / second).collect()
         }
+    }
+
+    /// Which of the views `pipeline` reads can be shown wrong and nothing else comes out in any round.
+    /// (`both`: those it reads and writes.)
+    fn not_seen(&self, pipeline: &ID3D12PipelineState, both: &[String]) -> Vec<&str> {
+        let read = |m: &&Made| !m.what.starts_with("system") && (!m.thing.written || both.contains(&m.what)) && !self.recipe.lines.iter().any(|w| w[0] == "wrong" && w[3] == m.what[1..]);
+        let runs = |round: u64, wrong: Option<&Made>| {
+            self.fill(round, false);
+            if let Some(wrong) = wrong {
+                self.show_wrong(wrong, round);
+            }
+            self.run(pipeline, 1);
+            self.written()
+        };
+        let mut left: Vec<&Made> = self.made.iter().filter(read).collect();
+        for round in 0..self.recipe.rounds {
+            let right = runs(round, None);
+            // (One that is written too is another by itself.)
+            left.retain(|m| runs(round, Some(m)).iter().zip(&right).all(|(a, b)| a.0 == m.what || a.2 == b.2));
+        }
+        left.into_iter().map(|m| m.what.as_str()).collect()
     }
 
     /// Everything it wrote.
@@ -645,12 +742,16 @@ impl<'a> Stand<'a> {
             }
             (m.what.clone(), m.thing.clone(), words)
         }).collect();
-        // (The next run draws into them again.)
+        self.again();
+        out
+    }
+
+    /// The next run draws into the targets again.
+    fn again(&self) {
         for t in &self.targets {
             // SAFETY: a target of ours.
             self.gpu.run(|l| unsafe { l.ResourceBarrier(&[turn(&t.there, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) });
         }
-        out
     }
 }
 
@@ -740,7 +841,7 @@ fn the_card_makes_the_same_of_both() {
                         let (kept, worst) = apart_when_kept(a, b);
                         println!("  round {round} {what}: {touched} of {} words written, {kinds} values; {}", a.len(), said.map_or("the same".to_owned(), |(n, far, first)| format!("{n} OTHERS, {kept} of them more than a step of a half float{}, up to {far} apart, first at {first}: {:08x} and {:08x} ({} and {})", worst.map_or(String::new(), |w| format!(" (the worst {} and {})", f32::from_bits(a[w]), f32::from_bits(b[w]))), a[first], b[first], f32::from_bits(a[first]), f32::from_bits(b[first]))));
                     }
-                    odd |= said.is_some();
+                    odd |= said.is_some() && (!recipe.rounded.contains(what) || apart_when_kept(a, b).0 > 0);
                 }
                 odd_rounds += u32::from(odd);
                 last = a;
@@ -749,24 +850,65 @@ fn the_card_makes_the_same_of_both() {
             if !much {
                 wrong.push(format!("{hash:016x} {stage:?}: nothing to look at"));
             }
-            let mut times = [f64::MAX; 2];
-            stand.fill(0, false);
-            for _ in 0..6 {
-                for n in 0..2 {
-                    stand.fill(0, true);
-                    times[n] = times[n].min(stand.run(&both[n], recipe.again) / f64::from(recipe.again) * 1000.0);
-                    if !stand.targets.is_empty() {
-                        stand.written();
-                    }
+            if let Some(written) = &recipe.each {
+                let mut unseen = stand.not_seen(&both[1], written);
+                if !recipe.idle.is_empty() {
+                    let theirs = stand.not_seen(&both[0], written);
+                    unseen.retain(|w| !theirs.contains(w) || !recipe.idle.iter().any(|i| i == w));
+                }
+                println!("  of what it reads, shown wrong and not seen: {unseen:?}");
+                if !unseen.is_empty() {
+                    wrong.push(format!("{named} {stage:?}: {unseen:?} not seen"));
                 }
             }
-            println!("  {odd_rounds} of {} rounds not the same; {:.1} -> {:.1} microseconds ({:+.0} %)", recipe.rounds, times[0], times[1], (times[1] / times[0] - 1.0) * 100.0);
+            // One after the other, [`TIMES`] of each at least, and what stands in the middle of them. A card that had nothing to do is slow at first:
+            // it works for a while before, and has little rest between.
+            let mut times = [Vec::new(), Vec::new()];
+            stand.fill(0, false);
+            let once = |n: usize| {
+                // (A counter that went on would lead out of its list.)
+                for m in stand.made.iter().filter(|m| m.thing.written && m.thing.kind == Kind::Raw) {
+                    put(&gpu, m, &recipe.fill(&m.what, &m.thing, 0));
+                }
+                let took = stand.run(&both[n], recipe.again);
+                stand.again();
+                took
+            };
+            let began = std::time::Instant::now();
+            while began.elapsed() < WARM {
+                once(0);
+            }
+            for _ in 0..TIMES.div_ceil(recipe.again).max(6) {
+                for n in 0..2 {
+                    times[n].extend(once(n));
+                }
+            }
+            times.iter_mut().for_each(|t| t.sort_unstable_by(f64::total_cmp));
+            let of = |part: usize| [0, 1].map(|n| times[n][times[n].len() * part / 4]);
+            let (first, middle, last) = (of(1), of(2), of(3));
+            println!("  {odd_rounds} of {} rounds not the same; {:.2} -> {:.2} microseconds ({:+.0} %), the middle of {} each (half of them {:.2} to {:.2}, {:.2} to {:.2})", recipe.rounds, middle[0], middle[1], (middle[1] / middle[0] - 1.0) * 100.0, times[0].len(), first[0], last[0], first[1], last[1]);
             if odd_rounds != 0 {
                 wrong.push(format!("{hash:016x} {stage:?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "not the same: {wrong:?}");
+}
+
+/// Each recipe is of a program that is in the list, and reads.
+#[test]
+fn the_recipes_are_of_programs_that_are_here() {
+    let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/shorter/alike")).unwrap();
+    let mut seen = 0;
+    for file in files.map(|f| f.unwrap().path()) {
+        let named = file.file_stem().unwrap().to_str().unwrap();
+        let hash = u64::from_str_radix(named.split('-').next().unwrap(), 16).unwrap();
+        assert!(ALL.iter().any(|s| s.hash == hash), "{named}");
+        let recipe = Recipe::read(&std::fs::read_to_string(&file).unwrap());
+        assert!(recipe.rounds > 1 && recipe.dispatch.iter().all(|&n| n > 0) && !recipe.lines.is_empty(), "{named}");
+        seen += 1;
+    }
+    assert!(seen > 0);
 }
 
 #[test]
@@ -786,6 +928,13 @@ fn a_recipe_says_what_lies_where() {
     let s = r.thing("s0", Kind::Texture { dimension: 2, one: false }, false, false, 0);
     assert!(s.edges == [(0, usize::MAX)] && s.format() == DXGI_FORMAT_R32_FLOAT);
     assert_eq!(r.fill("s0", &s, 0), (5..13).collect::<Vec<_>>());
+    assert_eq!([0.0, -1.0, 1.5, 65504.0, 1e9, f32::NEG_INFINITY, 1e-9, 6.103_515_6e-5].map(half), [0, 0xbc00, 0x3e00, 0x7bff, 0x7bff, 0xfc00, 0, 0x0400]);
+    assert!(half(f32::NAN) & 0x7fff > 0x7c00);
+    assert_eq!(Recipe::read("rounded 2 4\ns0 = 1").rounded, ["target 2", "target 4"]);
+    let r = Recipe::read("first 2\neach u0\nhalf s1\nwrong b132 134 602");
+    assert!(r.first == 2 && r.each == Some(vec!["u0".to_owned()]) && r.lines.len() == 2);
+    let s = r.thing("s1", Kind::Texture { dimension: 2, one: false }, false, false, 0);
+    assert_eq!((s.format(), s.texel(), s.words()), (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 64 * 64 * 4));
     // The same values for the same round, others for another.
     assert!(r.fill("b128", &b, 1) == r.fill("b128", &b, 1) && w != r.fill("b128", &b, 1));
     assert_eq!(apart(&[1, 0x7fc0_0000, 5], &[1, 0xffc0_0001, 7]), Some((1, 2, 2)));

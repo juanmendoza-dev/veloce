@@ -105,13 +105,14 @@ mod buffer_tests;
 #[cfg(test)]
 mod cards_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, halves_meet, rules_for};
+pub use by_hash::{ask_for_the_ray, code_key, draws_cables, fences_its_group, halves_meet, loads_moved, rules_for};
 pub mod sites;
 mod container;
 mod counted;
 pub mod handed;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod leave;
 mod lower;
 mod made;
 mod meshexact;
@@ -349,7 +350,7 @@ pub fn with_exact_floats<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// (`bitcode/fastfp.rs` `relax_products`). Off: infinities read from memory are not seen, a
 /// NaN spreads through the title's filters as black or bright dots, and the gain (0.1 to 0.3 ms
 /// a frame, a guess) is not measured. A trial switch: it goes once it is. In [`crate::SWITCHES`].
-/// Unset, it is on for [`lean`] programs.
+/// Unset, it is on for [`lean`] programs and where [`lean_part::PRODUCTS`] is asked for.
 pub(crate) fn class_cone() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LEONIDA_NATIVE_CLASS_CONE").ok()?.trim() {
@@ -357,10 +358,16 @@ pub(crate) fn class_cone() -> bool {
         "1" => Some(true),
         _ => None,
     });
-    fast_fp() && asked.unwrap_or_else(lean)
+    fast_fp() && asked.unwrap_or_else(|| lean() || lean_parts() & lean_part::PRODUCTS != 0)
 }
 
 static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`set_lean`] was told.
+    pub(crate) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// For the programs of the native renderer's pack, in this process: [`class_cone`] unless the environment says otherwise, and the
 /// bounds of a raw view's reads shared (`bitcode::opt::more`, `share_address_bounds`): for a host whose raw views begin less than 2 GiB
@@ -371,7 +378,82 @@ pub fn set_lean(on: bool) {
 }
 
 pub fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN.get() {
+        return on && !PLAIN.get();
+    }
     LEAN.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
+}
+
+/// The parts of the clean-up of [`set_lean`] that a card can have by themselves, a bit each ([`set_lean_parts`]). Those of the passes stand in
+/// `bitcode/opt/lean/parts.rs`, with what is left out of all of them.
+pub mod lean_part {
+    /// The reads of a raw view share the bound of their addresses (`bitcode::opt::more`, `drop_idle_wraps` and `share_address_bounds`).
+    pub const BOUNDS: u32 = 1;
+    /// A legacy product keeps its rule only where something needs it (`bitcode/fastfp.rs`, `relax_products`; [`super::class_cone`]).
+    pub const PRODUCTS: u32 = 1 << 1;
+    /// Whole numbers, tests, selects and blocks: folded, made once, simplified.
+    pub const VALUES: u32 = 1 << 2;
+    /// A select whose every reader wants one side alone is that side.
+    pub const GUARDS: u32 = 1 << 3;
+    /// Reads of the same place once, reads of neighbours together.
+    pub const READS: u32 = 1 << 4;
+    /// Counts of lanes, reads of another lane and votes in their shortest form.
+    pub const WAVES: u32 = 1 << 5;
+    /// Two branches in a row on one condition are one.
+    pub const REPEATED_TESTS: u32 = 1 << 6;
+    /// What an AMD card has.
+    pub const RADEON: u32 = BOUNDS | VALUES | GUARDS | READS | WAVES;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`set_lean_parts`] was told.
+    pub(crate) static TEST_LEAN_PARTS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+static LEAN_PARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// For the programs of the native renderer's pack on a card that does not get all of [`set_lean`]: these parts of it ([`lean_part`]).
+pub fn set_lean_parts(parts: u32) {
+    LEAN_PARTS.store(parts, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The switches of the parts, `0` off and `1` on, over what the card has: on an AMD card, and on another that has any. ([`lean_part::PRODUCTS`] has [`class_cone`]'s.)
+/// In [`crate::SWITCHES`].
+const LEAN_SWITCHES: [(u32, &str); 6] = [
+    (lean_part::BOUNDS, "LEONIDA_NATIVE_SHADER_LEAN_BOUNDS"),
+    (lean_part::VALUES, "LEONIDA_NATIVE_SHADER_LEAN_VALUES"),
+    (lean_part::GUARDS, "LEONIDA_NATIVE_SHADER_LEAN_GUARDS"),
+    (lean_part::READS, "LEONIDA_NATIVE_SHADER_LEAN_READS"),
+    (lean_part::WAVES, "LEONIDA_NATIVE_SHADER_LEAN_WAVES"),
+    (lean_part::REPEATED_TESTS, "LEONIDA_NATIVE_SHADER_LEAN_REPEATED_TESTS"),
+];
+
+/// `parts` with those switched on that `value` says `1` of, and without those it turns off as [`on_by_default`] does.
+fn switched_parts(parts: u32, value: impl Fn(&str) -> Option<String>) -> u32 {
+    LEAN_SWITCHES.iter().fold(parts, |parts, &(part, name)| match value(name).as_deref() {
+        Some("1") => parts | part,
+        value if on_by_default(value) => parts,
+        _ => parts & !part,
+    })
+}
+
+/// The parts of the clean-up ([`lean_part`]) the program at hand gets: none where all of it runs ([`lean`]), or in [`without_lean`]. The programs that
+/// keep the passes they had ([`OPT_MORE_HELD`]) have none either: AMD's compiler fails over one of them once equal values are one.
+pub(crate) fn lean_parts() -> u32 {
+    let parts = LEAN_PARTS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let parts = TEST_LEAN_PARTS.get().unwrap_or(parts);
+    if parts == 0 && radeon().is_none() || lean() || PLAIN.get() || OPT_MORE_HELD.contains(&by_hash::current_hash()) {
+        return 0;
+    }
+    static SWITCHED: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (on, keep) = *SWITCHED.get_or_init(|| {
+        let value = |name: &str| std::env::var(name).ok();
+        (switched_parts(0, value), switched_parts(u32::MAX, value))
+    });
+    parts & keep | on
 }
 
 /// An AMD card programs are made for with the care its driver wants ([`set_radeon`]).
@@ -448,6 +530,57 @@ pub(crate) fn intel() -> bool {
     INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the card the pack is for, in this process, has barycentrics: a pixel's weights (`SV_Barycentrics`) and a parameter's values at the three
+/// corners. One without refuses every program that asks for either, so a program whose usual form does is made once more so that it does not
+/// ([`without_barycentrics`]). All others are what they are for a card with them, byte for byte.
+pub fn set_host_barycentrics(there: bool) {
+    BARYCENTRICS.store(there, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the card has them on this thread, over [`set_host_barycentrics`] (tests).
+    pub(crate) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Barycentrics nobody reads are not asked for on this thread, over [`set_host_sparing_barycentrics`] (tests).
+    pub(crate) static TEST_SPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A program that counts as one of [`by_hash::NO_WEIGHTS`] (tests).
+    pub(crate) static TEST_NO_WEIGHTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the card has them ([`set_host_barycentrics`]).
+pub fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(there) = TEST_BARYCENTRICS.get() {
+        return there;
+    }
+    BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static WITHOUT_BARYCENTRICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the programs made on this thread asking for no barycentrics, which is right for those of [`by_hash::NO_WEIGHTS`]. The rasterizer
+/// interpolates every parameter: a weight that comes to a read through a join is taken for the card's own ([`crate::io::raise`]). As a number a weight
+/// is zero: what is left of it in a register nobody wrote.
+pub(crate) fn without_barycentrics<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            WITHOUT_BARYCENTRICS.set(self.0);
+        }
+    }
+    let _before = Before(WITHOUT_BARYCENTRICS.replace(true));
+    f()
+}
+
+/// Whether the program being made may ask for barycentrics.
+pub(crate) fn may_ask_for_barycentrics() -> bool {
+    !WITHOUT_BARYCENTRICS.get()
+}
+
 /// `LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS` (on; `0` off, [`on_by_default`]): on an Intel card no pixel program's killed lanes ask their quad
 /// whether to go on ([`kills`]). In [`crate::SWITCHES`].
 fn no_live_quads() -> bool {
@@ -477,6 +610,42 @@ pub fn exact_replacements() -> bool {
     lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
 }
 
+static LESS_SCRATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says the programs are for a card whose compiler puts what it has no register for into memory of each lane's own, at a high price where the card is
+/// full: [`loops_leave`] and [`probe_loop`] hold there. For [`crate`]'s caller, before the first program; every AMD card's pack says so.
+pub fn set_less_scratch(on: bool) {
+    LESS_SCRATCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`set_less_scratch`] on this thread (tests).
+    pub(crate) static TEST_LESS_SCRATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn less_scratch() -> bool {
+    #[cfg(test)]
+    if TEST_LESS_SCRATCH.get() {
+        return true;
+    }
+    LESS_SCRATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LEONIDA_NATIVE_SHADER_LOOPS_LEAVE` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], a lane at a loop's limit in a compute program leaves by
+/// the loop's own end ([`leave`]). In [`crate::SWITCHES`].
+fn loops_leave() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LOOPS_LEAVE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_PROBE_LOOP` (on; `0` off, [`on_by_default`]): with [`set_less_scratch`], the program that places the light probes asks its eight
+/// cells in a loop (`by_hash::PROBES`). In [`crate::SWITCHES`].
+fn probe_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    less_scratch() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_PROBE_LOOP").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
 /// In [`crate::SWITCHES`].
 fn cables() -> bool {
@@ -489,6 +658,56 @@ fn cables() -> bool {
 pub fn mesh_rows_unknown() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     host_nvidia() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_MESH_ROWS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_VIEW_ENDS` and `LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL` (on; `0` off, [`on_by_default`]): with [`set_lean`], too, a place in the
+/// title's heap of views that a program works out ends with the title's own; without the second in the programs that a ray's hits call alone
+/// ([`by_hash::BY_HITS`]). On every other card it always does. In [`crate::SWITCHES`].
+pub fn view_places_end() -> bool {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (some, all) = *ON.get_or_init(|| {
+        let on = |name: &str| on_by_default(std::env::var(name).ok().as_deref());
+        (on("LEONIDA_NATIVE_SHADER_VIEW_ENDS"), on("LEONIDA_NATIVE_SHADER_VIEW_ENDS_ALL"))
+    });
+    !lean() || some && (all || called_by_hits(by_hash::current_hash()))
+}
+
+/// Whether program `hash` is one of [`by_hash::BY_HITS`].
+pub fn called_by_hits(hash: u64) -> bool {
+    by_hash::BY_HITS.binary_search(&hash).is_ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`layer_gradients`] on this thread, whatever the card and the environment say (tests).
+    pub(crate) static TEST_LAYER_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_NATIVE_LAYER_GRADIENTS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a pixel program's texture read behind a branch that only some
+/// pixels of a quad take is one at the level the whole quad asks for (`bitcode/opt/quad_gradients.rs`). Such a card reads the finest level there, and
+/// the layers of a road glitter at night along every edge of such a branch. For the pack's programs ([`lean`]). In [`crate::SWITCHES`].
+pub fn layer_gradients() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LAYER_GRADIENTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_LAYER_GRADIENTS").ok().as_deref()))
+}
+
+/// Whether [`layer_gradients`] may make another program of `container`: whether it is a pixel program that reads a texture without saying at which
+/// level. Most of those come out as they were. (Code that does not decode may have such a read.)
+pub fn layer_gradients_may_change(container: &[u8]) -> bool {
+    let programs = Container::parse(container).ok().and_then(|c| crate::native_programs(c.part(FourCC::DXIL)?.data).ok());
+    let asks = |i: &crate::gfx10::Instruction| i.name().is_some_and(takes_the_quads_level);
+    programs.is_some_and(|all| {
+        all.iter().filter(|p| p.stage == HwStage::Ps).any(|p| crate::gfx10::decode(&p.patched_code()).map_or(true, |code| code.iter().any(asks)))
+    })
+}
+
+/// Whether the texture unit takes the level of a read by the instruction `name` from the quad: not of one with a level or changes of its own.
+fn takes_the_quads_level(name: &str) -> bool {
+    name.strip_prefix("image_sample").is_some_and(|how| !how.split('_').any(|part| matches!(part, "l" | "lz" | "d" | "cd")))
 }
 
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
@@ -591,6 +810,21 @@ pub fn fog_translated() -> bool {
     radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_TRANSLATED").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_FOG_BURSTS` (on; `0` off, [`on_by_default`]): on NVIDIA's cards ([`set_lean`]) the march through the fog is ours for fifteen of
+/// its 32 kinds of tile (`FOG_TILES` in the pack's `lib.rs`), which asks for what a step reads in a few bursts; off, it is the translation there too,
+/// as on every other card. In [`crate::SWITCHES`].
+pub fn fog_bursts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_BURSTS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_SUN_TRANSLATED` (on; `0` off, [`on_by_default`]): on every AMD card the program of the sun's shadows from its maps is the
+/// translation in place of ours (`TRANSLATED_AMD` in the pack's `ours.rs`). In [`crate::SWITCHES`].
+pub fn sun_translated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_SUN_TRANSLATED").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_FOG_EXACT` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
 /// under Wine the RX 7000 ones) two programs of the lit fog are translated without the fast floats ([`with_exact_floats`]; `FOG` in the pack's
 /// `lib.rs`). The usual engine has the `fast` flag on NVIDIA's cards alone. In [`crate::SWITCHES`].
@@ -598,6 +832,52 @@ pub fn fog_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_EXACT").ok().as_deref()))
 }
+
+/// `LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT` (on; `0` off, [`on_by_default`]): on NVIDIA's cards, whose programs alone are cleaned up whole ([`lean`]), a legacy
+/// product of the program at hand keeps its rule beside every factor that is not seen to be finite, a value read from a picture among them, if it is one of
+/// [`ENDLESS_LIGHT_PROGRAMS`]; and it is written without the `fast` flag, as is all that its factors are made of: by that flag the driver could take the rule out again
+/// (`bitcode/fastfp.rs`, `keep_products_whole`). In [`crate::SWITCHES`].
+pub(crate) fn whole_products() -> bool {
+    has_whole_products(by_hash::current_hash())
+}
+
+/// [`whole_products`] of program `hash`, on the card programs are made for.
+pub fn has_whole_products(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = || *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_ENDLESS_LIGHT").ok().as_deref()));
+    lean() && leaves_endless_light_out(hash) && asked()
+}
+
+/// Whether program `hash` is one of [`ENDLESS_LIGHT_PROGRAMS`].
+pub fn leaves_endless_light_out(hash: u64) -> bool {
+    ENDLESS_LIGHT_PROGRAMS.contains(&hash)
+}
+
+/// Those programs. (For the test of who gets them anew.)
+pub fn leave_endless_light_out() -> impl Iterator<Item = u64> {
+    ENDLESS_LIGHT_PROGRAMS.into_iter()
+}
+
+/// Programs behind the traced reflections that blend the rays of a pixel's neighbours and of the frames before. Each weighs a ray's light by
+/// `1 / (1 + s * its brightness)`: where the light is endless the weight is nought, and as on the console nought times anything is nought, the ray is left
+/// out. The clean-up of NVIDIA's cards took what a picture holds for finite and asked for nought at the light alone, so nought times an endless light was
+/// no number, and went on over the neighbours and the frames.
+///
+/// Told by their code: in the packs before number 7 each has such a weight with the rule at the light's side alone, and a way from there to a picture it
+/// writes. That a picture holds endless light there in play is known where Ray Reconstruction gathers the rays (`shaders/rr_energy.hlsl` of the renderer), and
+/// not shown elsewhere. Other programs have such weights too; these alone were held against what they were.
+///
+/// Two of them add such a light up once more by products without the rule, on the console too. In `ca51795af843817e` the test behind that sum is false for no
+/// number, so the point keeps its own light, weighed with the rule: a point endless in every colour gives nought, one endless in a single colour no number
+/// (read in the title's own code; only where it stores the light plainly, for its other way makes nought of no number anyhow). In `9a33a94e28209a2f` it is
+/// two products of 280.
+const ENDLESS_LIGHT_PROGRAMS: [u64; 25] = [
+    0x0687_86c4_b7e0_4851, 0x0ffd_3b91_1e35_e7d0, 0x1069_ceb5_74bc_92ca, 0x2d16_a9b3_0ad8_b6bb, 0x3499_2f2b_65a7_89a5,
+    0x3c9d_23fa_83d6_3d43, 0x4031_c6c0_5fa7_ec48, 0x441c_0b39_40dd_fa2d, 0x5bd8_c98d_531f_1ffb, 0x6338_1c32_50b2_87fa,
+    0x6547_aeee_f562_cc81, 0x70b2_05a9_bd63_b9f0, 0x7188_3e40_620a_567a, 0x7805_46be_ec57_8f2c, 0x81c5_35cf_85fd_9fd5,
+    0x9a33_a94e_2820_9a2f, 0xa1e3_9804_6e06_4c21, 0xb1ef_93ea_4cf2_4e66, 0xc2e7_9432_ea3a_a5fe, 0xc6e2_5bcb_f786_246b,
+    0xca51_795a_f843_817e, 0xcdaa_46da_629c_a631, 0xdce0_85c0_7b94_14b6, 0xefa0_8e9c_39dd_660b, 0xff6f_df23_ce0b_9048,
+];
 
 /// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that
 /// they differ between the lanes (`shader.rs`, `LIGHT_AROUND`). In [`crate::SWITCHES`].
@@ -1270,6 +1550,35 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether a program made here asks the card for barycentrics (its container's `SFI0`).
+pub fn asks_for_barycentrics(dxil: &[u8]) -> bool {
+    let bits = Container::parse(dxil).ok().and_then(|c| c.part(FourCC::SFI0).and_then(|p| p.data.get(2).copied()));
+    bits.is_some_and(|b| b & 1 << (17 - 16) != 0)
+}
+
+/// Whether the card has no barycentrics and the program of this number is one that is made without them there ([`by_hash::NO_WEIGHTS`]): for who has a pack that was made
+/// before that was done.
+pub fn made_without_barycentrics(hash: u64) -> bool {
+    !host_barycentrics() && by_hash::NO_WEIGHTS.contains(&hash)
+}
+
+/// [`translate`] of the program built ([`translate_as_usual`]). A pixel program that asks for barycentrics is made once more without where the card
+/// has none ([`set_host_barycentrics`]), if it is one of [`by_hash::NO_WEIGHTS`], and else not made; every other is the same for both.
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let usual = translate_as_usual(c, native, p);
+    if native.stage != HwStage::Ps || host_barycentrics() || !usual.as_ref().is_ok_and(|shader| asks_for_barycentrics(&shader.dxil)) {
+        return usual;
+    }
+    let hash = by_hash::hash(c);
+    let listed = by_hash::NO_WEIGHTS.contains(&hash);
+    #[cfg(test)]
+    let listed = listed || TEST_NO_WEIGHTS.get() == Some(hash);
+    if !listed {
+        return Err(ShaderError::Unsupported { offset: 0, what: "barycentrics, which the card has not, in a program not known to do without" });
+    }
+    without_barycentrics(|| translate_as_usual(c, native, p))
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
@@ -1277,7 +1586,7 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
 /// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
 /// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones. For Intel's: [`kills`].
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_as_usual(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
@@ -1335,7 +1644,7 @@ fn kills(hash: u64, p: &ir::Program) -> Kills {
 const TEXTURED_EIGHT: u64 = 0xc5d4_ff74_b695_d1f2;
 
 thread_local! {
-    /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
+    /// Why the last [`translate_as_usual`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
 }

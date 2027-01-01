@@ -95,11 +95,18 @@ fn number(text: &str) -> Option<f64> {
     if text == "off" { Some(0.0) } else { text.parse().ok() }
 }
 
+/// A size of the picture, with the word a player looks for beside one that is not 16:9: there is no other sign of it in the menu.
+pub(super) fn size_name(text: &str, value: f64) -> String {
+    let (width, height) = leonida_game::settings::size_of(value);
+    let size = text.replacen('x', " \u{d7} ", 1);
+    if u64::from(width) * 10 == u64::from(height) * 16 { format!("{size} \u{b7} 16:10") } else if u64::from(width) * 9 > u64::from(height) * 16 { format!("{size} \u{b7} {}", leonida_core::i18n::text("menu.choice.ultrawide")) } else { size }
+}
+
 /// The name of value `i` of an option.
 pub(super) fn name_of(opt: &Opt, i: usize) -> String {
     let c = &opt.def.choices[i];
     match opt.def.target {
-        Target::OutputSize { .. } => c.text.replacen('x', " \u{d7} ", 1),
+        Target::OutputSize { .. } => size_name(c.text, c.value),
         Target::Color(leonida_game::settings::Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
         Target::FirstPersonFov | Target::FrameWarpReach => figure(format!("{}\u{b0}", c.text)),
         _ if matches!(opt.def.key, "hdr_peak_brightness" | "hdr_paper_white") => format!("{} nits", c.text),
@@ -390,6 +397,17 @@ mod tests {
         assert_eq!(c.list[c.at].raw, 0);
         // A title's value nobody read yet is not made up.
         assert_eq!(of_option(&opt("water_quality")).shown(), t("menu.choice.auto"));
+    }
+
+    #[test]
+    fn a_size_wider_than_16_9_says_so() {
+        let o = opt("resolution");
+        for (i, c) in o.def.choices.iter().enumerate() {
+            let wide = matches!(c.text, "5120x2160" | "5120x1440" | "3840x1600" | "3440x1440" | "3840x1080" | "2560x1080");
+            assert_eq!(name_of(&o, i).ends_with(t("menu.choice.ultrawide")), wide, "{}", c.text);
+            let tall = matches!(c.text, "3840x2400" | "2560x1600" | "1920x1200" | "1680x1050" | "1280x800");
+            assert_eq!(name_of(&o, i).ends_with(" \u{b7} 16:10"), tall, "{}", c.text);
+        }
     }
 
     #[test]

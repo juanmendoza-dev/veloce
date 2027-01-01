@@ -14,6 +14,14 @@
 //! Two mesh programs were here once, 2ee026ab and 321d411b. With them huge triangles lay in the shadows a lamp keeps on an RTX 3090, and its light went out
 //! by halves (21 of 33 pictures of one place, 0 of 34 without the two); two RTX 50 cards never had it. Likely, not proven: each wave of theirs said its own
 //! count of vertices and triangles, and the card goes by the first thread of the whole group. A program here says one count that all of a group have.
+//! Five of the compute programs, whose sources are the usual engine's (`shaders/replace` there), were timed beside the pack's own off the game, with
+//! made-up inputs (RTX 4070 Laptop, `shorter/alike.rs`): the local exposure's grid (fd465200) -53 %, the sun's shadow outside the cascades (65de113e,
+//! 804b342c) -35 to -67 %, the bins of rays (2809db6c, 9d1d228b) -69 to -88 %. The bins and the grid come out the same bit for bit. The shadow is what the
+//! game's own arithmetic gives; the pack's has fast floats for these cards, and up to 0.07 % of its pixels end on other last bits.
+//! A sixth (940c2635, the light from the probes for what light goes through) has the values of the game's own arithmetic too, for 7 to 12 % less where
+//! surfaces are large and nothing less where every pixel is another one.
+//! A seventh (34fb51b8, the light that bounces) is the pack's own source as it is now, for packs made before it: it reads the light round a point four
+//! places at a time, for 4 to 18 % less, and writes the same words.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -31,11 +39,24 @@ struct Shorter {
     /// It counts on waves of 32, or on how these cards round.
     nvidia: bool,
     code: &'static [u8],
+    /// What it says of the pack's general mends: the name, and why it needs none.
+    #[cfg(test)]
+    mends: &'static [(&'static str, Option<&'static str>)],
 }
 
 macro_rules! shorter {
-    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
-        &[$(Shorter { hash: $hash, stage: Stage::$stage, binds: $binds, nvidia: $nvidia, code: include_bytes!(concat!(env!("OUT_DIR"), "/shorter-", $name, ".dxil")) }),*]
+    (@why) => { None };
+    (@why $why:literal) => { Some($why) };
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*] $(, [$($mend:ident $(: $why:literal)?),*])?)),* $(,)?) => {
+        &[$(Shorter {
+            hash: $hash,
+            stage: Stage::$stage,
+            binds: $binds,
+            nvidia: $nvidia,
+            code: include_bytes!(concat!(env!("OUT_DIR"), "/shorter-", $name, ".dxil")),
+            #[cfg(test)]
+            mends: &[$($((stringify!($mend), shorter!(@why $($why)?))),*)?],
+        }),*]
     };
 }
 
@@ -115,16 +136,45 @@ fn asks(code: &[u8]) -> u64 {
 impl Shorter {
     /// Whether it may run in the place of `code`, which binds what `bindings` says.
     fn fits(&self, bindings: &[u8], code: &[u8]) -> bool {
-        blake3::hash(bindings).as_bytes()[..8] == self.binds.to_be_bytes()
-            && asks(self.code) & !asks(code) == 0
-            && [b"ISG1", b"OSG1", b"PSG1"].iter().all(|name| signature(self.code, name).is_some_and(|own| Some(own) == signature(code, name)))
-            && declared(code).zip(declared(self.code)).is_some_and(|(there, own)| own.iter().all(|d| there.contains(d)))
+        self.why_not(bindings, code).is_none()
+    }
+
+    /// What keeps it from that.
+    fn why_not(&self, bindings: &[u8], code: &[u8]) -> Option<&'static str> {
+        if blake3::hash(bindings).as_bytes()[..8] != self.binds.to_be_bytes() {
+            Some("other binding data")
+        } else if asks(self.code) & !asks(code) != 0 {
+            Some("it asks more of the card")
+        } else if ![b"ISG1", b"OSG1", b"PSG1"].iter().all(|name| signature(self.code, name).is_some_and(|own| Some(own) == signature(code, name))) {
+            Some("another signature")
+        } else if !declared(code).zip(declared(self.code)).is_some_and(|(there, own)| own.iter().all(|d| there.contains(d))) {
+            Some("it binds what the pack's does not")
+        } else {
+            None
+        }
     }
 }
 
 /// The shorter code of program `hash`, of which a pack has `code` and `bindings`.
 pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
     on(ON_NVIDIA.load(Relaxed), off(), hash, stage, bindings, code)
+}
+
+/// Says once which of those that are on the pack leaves aside, and why. `there`: the binding data and the code it has for a program, if a shorter one
+/// would run in its place.
+pub(super) fn say_left_out<'a>(there: impl Fn(u64, Stage) -> Option<(&'a [u8], &'a [u8])>) {
+    let out = left_out(ON_NVIDIA.load(Relaxed), off(), ALL, there);
+    if !out.is_empty() {
+        tracing::info!("PC renderer: shorter forms left aside, the pack's programs are not those they were written for: {}", out.join(", "));
+    }
+}
+
+fn left_out<'a>(nvidia: bool, off: &Off, all: &[Shorter], there: impl Fn(u64, Stage) -> Option<(&'a [u8], &'a [u8])>) -> Vec<String> {
+    let on = all.iter().filter(|s| (nvidia || !s.nvidia) && !off.has(s.hash));
+    on.filter_map(|s| {
+        let (bindings, code) = there(s.hash, s.stage)?;
+        Some(format!("{:016x} {:?} ({})", s.hash, s.stage, s.why_not(bindings, code)?))
+    }).collect()
 }
 
 /// Another name when others of these run: a preparation from before has their pipelines with other programs ([`super::prepare`]).
@@ -145,9 +195,12 @@ fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &
 
 #[cfg(test)]
 mod alike;
+#[cfg(test)]
+mod listing;
 
 #[cfg(test)]
 mod tests {
+    use super::listing::Listing;
     use super::*;
 
     #[test]
@@ -155,8 +208,54 @@ mod tests {
         for (n, s) in ALL.iter().enumerate() {
             assert!(s.code.starts_with(b"DXBC") && u32::from_le_bytes(s.code[24..28].try_into().unwrap()) as usize == s.code.len(), "{:016x}", s.hash);
             assert!(ALL[..n].iter().all(|o| (o.hash, o.stage) != (s.hash, s.stage)), "{:016x} twice", s.hash);
+            // (A form for the quad mask compiled without its switch is the other form: it leaves no pixel out, and reads its words where that one has them.)
+            assert!(ALL[..n].iter().all(|o| o.hash != s.hash || o.code != s.code), "{:016x}: {:?} has the code of its other form", s.hash, s.stage);
             assert!(declared(s.code).is_some_and(|d| !d.is_empty()), "{:016x}", s.hash);
         }
+    }
+
+    /// NVIDIA's driver returns stale values for some of the constants whose row it knows as it compiles a program of a mesh pipeline. So the pack's programs
+    /// that draw read every one at its row plus a nought the renderer hands in, but for that nought itself (`pack/README.md`, "Constants at rows the driver
+    /// does not know"). What runs in their place has to do the same.
+    #[test]
+    fn what_draws_reads_its_constants_as_the_packs_own_does() {
+        let named = |s: &&Shorter| (s.stage != Stage::Compute).then(|| Listing::of(s.code).known_rows()).filter(|&n| n > 0).map(|n| format!("{:016x} {:?}: {n}", s.hash, s.stage));
+        let wrong: Vec<String> = ALL.iter().filter_map(|s| named(&s)).collect();
+        assert!(wrong.is_empty(), "constants read at rows the driver knows: {wrong:?}");
+    }
+
+    /// A mend the pack makes in whatever program has the fault does not reach what runs here in the place of one. So each says what it has of those
+    /// (`general_mends.rs` of the pack), or why it needs none, and what can be told from its code is held against that.
+    #[test]
+    fn each_says_what_it_has_of_the_packs_general_mends() {
+        macro_rules! general_mends {
+            ($(($mend:ident, $since:literal, $cards:literal, $switch:literal, [$($stage:ident),*])),* $(,)?) => { [$((stringify!($mend), &[$(Stage::$stage),*][..])),*] };
+        }
+        let mends: &[(&str, &[Stage])] = &include!("../../../../pack/crates/leonida-native-pack/src/general_mends.rs");
+        let mut wrong = Vec::new();
+        for s in ALL {
+            let of_its = |name: &str| mends.iter().any(|(mend, stages)| *mend == name && stages.contains(&s.stage));
+            let mut say = |what: String| wrong.push(format!("{:016x} {:?} {what}", s.hash, s.stage));
+            s.mends.iter().filter(|m| !of_its(m.0)).for_each(|m| say(format!("speaks of {}, which is no mend for its stage", m.0)));
+            let listing = mends.iter().any(|m| m.1.contains(&s.stage)).then(|| Listing::of(s.code));
+            for (mend, _) in mends.iter().filter(|m| of_its(m.0)) {
+                let fault = listing.as_ref().and_then(|l| match *mend {
+                    "Rows" => Some(l.known_rows() > 0),
+                    "Level" => Some(l.split_reads() > 0),
+                    _ => None,
+                });
+                let said: Vec<_> = s.mends.iter().filter(|m| m.0 == *mend).map(|m| m.1).collect();
+                match (&said[..], fault) {
+                    ([], _) => say(format!("says nothing of {mend}: look whether it has the fault, and name the mend in `shorter/list.rs`")),
+                    ([None], Some(true)) => say(format!("says it has {mend}, and its code has the fault")),
+                    ([Some(_)], Some(false)) => say(format!("says why it is without {mend}, and nothing in its code asks for that")),
+                    ([Some(why)], _) if why.len() < 20 => say(format!("gives no reason why it is without {mend}")),
+                    ([_], _) => {}
+                    _ => say(format!("speaks of {mend} twice")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// One stands in for a program that binds and hands on the same, on its own cards, unless it is off.
@@ -176,6 +275,26 @@ mod tests {
         for s in ALL {
             assert!([false, true].iter().all(|&nvidia| on(nvidia, &Off::None, s.hash, s.stage, bindings, s.code).is_none()), "{:016x}", s.hash);
         }
+    }
+
+    /// The journal names what the pack leaves aside, with the reason: not what runs, what is off, nor what the pack has not.
+    #[test]
+    fn what_is_left_aside_is_named() {
+        let bindings: &[u8] = b"what it was written against";
+        let binds = u64::from_be_bytes(blake3::hash(bindings).as_bytes()[..8].try_into().unwrap());
+        let (mesh, pixel) = (ALL.iter().find(|s| s.stage == Stage::Mesh).unwrap(), ALL.iter().find(|s| s.stage == Stage::Pixel && !s.nvidia).unwrap());
+        let all = [Shorter { binds, nvidia: true, ..*mesh }, Shorter { binds, ..*pixel }];
+        let own = |hash: u64, _| Some((bindings, all.iter().find(|s| s.hash == hash).unwrap().code));
+        assert!(left_out(true, &Off::None, &all, own).is_empty());
+        let other = |hash: u64, _| Some((&bindings[1..], own(hash, Stage::Mesh)?.1));
+        let named = |s: &Shorter, why: &str| format!("{:016x} {:?} ({why})", s.hash, s.stage);
+        assert_eq!(left_out(true, &Off::None, &all, other), all.each_ref().map(|s| named(s, "other binding data")));
+        assert_eq!(left_out(false, &Off::None, &all, other), [named(pixel, "other binding data")]);
+        assert_eq!(left_out(true, &Off::Some(vec![pixel.hash]), &all, other), [named(mesh, "other binding data")]);
+        assert!(left_out(true, &Off::All, &all, other).is_empty() && left_out(true, &Off::None, &all, |_, _| None).is_empty());
+        // The same binding data, but the code of the other of the two.
+        let swapped = left_out(true, &Off::None, &all, |hash, _| Some((bindings, if hash == mesh.hash { pixel.code } else { mesh.code })));
+        assert!(swapped.len() == 2 && swapped.iter().all(|s| !s.contains("binding data")), "{swapped:?}");
     }
 
     /// A preparation counts for the programs it was made with.

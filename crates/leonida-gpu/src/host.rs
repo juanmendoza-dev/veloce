@@ -3346,6 +3346,9 @@ pub(crate) fn removal_context() -> String {
     if let Some(lamps) = crate::lamp_maps::said() {
         let _ = write!(text, "; {lamps}");
     }
+    if let Some(alone) = crate::firstalone::said() {
+        let _ = write!(text, "; {alone}");
+    }
     // Never waited for: the thread that holds it may be the one that fails,
     // or wait for something it holds.
     let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
@@ -3853,7 +3856,7 @@ pub(crate) fn process_memory() -> (u64, u64) {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    (c.WorkingSetSize as u64, crate::page_file::used(c.PagefileUsage as u64))
 }
 
 /// The system's commit charge and its limit, in bytes (`CommitTotal` and
@@ -3871,7 +3874,9 @@ pub(crate) fn system_commit() -> Option<(u64, u64)> {
         return None;
     }
     let page = info.PageSize as u64;
-    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+    // (What is held for the title is not used yet.)
+    let used = (info.CommitTotal as u64).saturating_mul(page).saturating_sub(crate::page_file::held());
+    Some((used, (info.CommitLimit as u64).saturating_mul(page)))
 }
 
 /// The memory line's commit fields, appended after its other fields (tools
@@ -4770,6 +4775,8 @@ fn create() -> windows::core::Result<Host> {
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rx_9000_device(d.DeviceId)),
         );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
+        // (Before the first queue: each has such memory of the driver's.)
+        crate::drivers_own::stays(amd, on_wine());
         if amd {
             let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));
             let forms: Vec<String> = forms
@@ -6869,6 +6876,8 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// A draw that runs alone on the card is all it has (`crate::firstalone`).
+    alone: Option<crate::firstalone::Alone>,
 }
 
 impl Deferred {
@@ -6913,6 +6922,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            alone,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -6941,6 +6951,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *alone = None;
     }
 }
 
@@ -12660,6 +12671,21 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        if crate::firstalone::any() && runs.iter().any(|run| run.is_alone()) {
+            // (Each part is waited for, and waits for everything before it.)
+            for run in runs.chunk_by(|a, b| !a.is_alone() && !b.is_alone()) {
+                let (began, alone) = (std::time::Instant::now(), run[0].takes_alone());
+                if let Some(alone) = &alone {
+                    // (What was sent beside the title's lists is not asked here.)
+                    alone.goes(false);
+                }
+                self.execute(run);
+                if let Some(alone) = alone {
+                    alone.ran(began.elapsed());
+                }
+            }
+            return;
+        }
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None, None);
     }
 
@@ -13209,6 +13235,9 @@ impl Host {
             crate::list::recycle(lists, &order);
             return held.filter(|_| more);
         }
+        if crate::firstalone::any() && lists.iter().any(|list| list.host().is_alone()) {
+            return self.execute_apart(lists, order, queue, after, held, more, full);
+        }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
@@ -13276,6 +13305,90 @@ impl Host {
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
         submitted
+    }
+
+    /// [`Host::execute_late_group`], where a list has a draw that runs alone (`crate::firstalone`): the lists go to the card
+    /// in the same order in groups, and each such list is one that is sent once the card has done all it was given and is
+    /// done before the next. The submission lock is held from the first of them on, so that nothing else of the title's is
+    /// sent meanwhile.
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_apart<'a>(
+        &'a self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        mut held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        more: bool,
+        mut full: Option<&mut bool>,
+    ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
+        for group in crate::firstalone::groups(lists, order) {
+            let mut submitted = held.take().unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+            let (began, alone) = (std::time::Instant::now(), !group.alone.is_empty() && !crate::firstalone::given_up());
+            if alone {
+                let idle = self.card_idle(&mut submitted);
+                #[cfg(test)]
+                crate::firstalone::SEEN.lock().unwrap().push(submissions());
+                // (A card lost by now was lost by something before it. Its fences read as passed, so it is asked.)
+                if !removal::gone(self) {
+                    crate::firstalone::go(&group.alone, idle, began.elapsed());
+                }
+            }
+            held = self.execute_late_group(group.lists, group.order, queue, after, Some(submitted), true, full.as_deref_mut());
+            if alone && let Some(submitted) = &mut held {
+                // Once this comes back the list has run: with the card lost it does not (`Host::relay_land` ends the run).
+                self.settle(submitted, WHY_SYNC);
+                #[cfg(test)]
+                crate::firstalone::SEEN.lock().unwrap().push(submissions());
+                group.alone.into_iter().for_each(|alone| alone.ran(began.elapsed()));
+            }
+        }
+        held.filter(|_| more)
+    }
+
+    /// Waits until the card has done all it was given on the queues for graphics, compute and copies: the title's lists have
+    /// run and landed, and what was sent beside them there as well. With the submission lock, whose value `submitted` is.
+    /// Bounded for what was sent beside them (`crate::firstalone::AT_MOST`): false where it is not known to be done by then.
+    fn card_idle(&self, submitted: &mut [u64; 2]) -> bool {
+        self.settle(submitted, WHY_SYNC);
+        // SAFETY: plain creations.
+        let fence = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+        let sent = (|| {
+            let ends = [fence()?, fence()?, fence()?];
+            // SAFETY: live queues and fences of one device; the graphics queue under its own lock.
+            unsafe {
+                self.with_queue(crate::queues::GRAPHICS, |q| q.Signal(&ends[0], 1))?;
+                self.with_queue(crate::queues::COMPUTE, |q| q.Signal(&ends[1], 1))?;
+                self.copy_queue.Signal(&ends[2], 1)?;
+            }
+            windows::core::Result::Ok(ends)
+        })();
+        let ends = match sent {
+            Ok(ends) => ends,
+            Err(e) => {
+                tracing::warn!(error = %e, "the card could not be waited for beside a draw that runs alone");
+                return false;
+            }
+        };
+        let until = std::time::Instant::now() + crate::firstalone::AT_MOST;
+        // SAFETY: plain queries of live fences (a removed device's read as done).
+        while ends.iter().any(|end| unsafe { end.GetCompletedValue() } == 0) {
+            if std::time::Instant::now() >= until {
+                // (It may still signal them.)
+                std::mem::forget(ends);
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        true
+    }
+
+    /// For a test: the queue for compute goes on with nothing before `fence` is at 1.
+    #[cfg(test)]
+    pub(crate) fn compute_waits_for(&self, fence: &ID3D12Fence) {
+        // SAFETY: a live fence of the queue's device.
+        self.with_queue(crate::queues::COMPUTE, |q| unsafe { q.Wait(fence, 1) }).expect("a queue that waits");
     }
 
     /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
@@ -16111,6 +16224,19 @@ impl HostList {
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
         self.deferred().ends_at_write
+    }
+
+    /// All the list has is a draw that runs alone on the card (`crate::firstalone`): it is sent with nothing beside it.
+    pub(crate) fn runs_alone(&self, alone: crate::firstalone::Alone) {
+        self.deferred().alone = Some(alone);
+    }
+
+    pub(crate) fn is_alone(&self) -> bool {
+        self.deferred().alone.is_some()
+    }
+
+    pub(crate) fn takes_alone(&self) -> Option<crate::firstalone::Alone> {
+        self.deferred().alone.take()
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -23961,6 +24087,9 @@ pub(crate) mod pix_test_support {
         SetGraphicsRootSignature(usize),
         DispatchMesh([u32; 3]),
         DrawInstanced([u32; 4]),
+        Dispatch([u32; 3]),
+        /// The global barriers of one `Barrier` call.
+        Barrier(Vec<crate::barriers::Global>),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -23973,6 +24102,8 @@ pub(crate) mod pix_test_support {
     const SLOT_SET_GRAPHICS_ROOT_SIGNATURE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>();
     const SLOT_DISPATCH_MESH: usize = offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / size_of::<*const ()>();
+    const SLOT_DISPATCH: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, Dispatch) / size_of::<*const ()>();
+    const SLOT_BARRIER: usize = offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>();
     const SLOT_DRAW_INSTANCED: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, DrawInstanced) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
@@ -24070,6 +24201,24 @@ pub(crate) mod pix_test_support {
             .push(MockListPixOp::SetGraphicsRootSignature(signature as usize));
     }
 
+    unsafe extern "system" fn mock_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Dispatch([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        // SAFETY: the caller's groups, each with as many barriers of its kind as it says.
+        let globals = unsafe { std::slice::from_raw_parts(groups, count as usize) }
+            .iter()
+            .filter(|group| group.Type == D3D12_BARRIER_TYPE_GLOBAL)
+            .flat_map(|group| unsafe {
+                let first = group.Anonymous.pGlobalBarriers.cast::<crate::barriers::Global>();
+                std::slice::from_raw_parts(first, group.NumBarriers as usize)
+            });
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::Barrier(globals.copied().collect()));
+    }
+
     unsafe extern "system" fn mock_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
         obj.ops
@@ -24165,6 +24314,8 @@ pub(crate) mod pix_test_support {
         t[SLOT_SET_PIPELINE_STATE] = mock_set_pipeline_state as *const ();
         t[SLOT_SET_GRAPHICS_ROOT_SIGNATURE] = mock_set_root_signature as *const ();
         t[SLOT_DISPATCH_MESH] = mock_dispatch_mesh as *const ();
+        t[SLOT_DISPATCH] = mock_dispatch as *const ();
+        t[SLOT_BARRIER] = mock_barrier as *const ();
         t[SLOT_DRAW_INSTANCED] = mock_draw_instanced as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
@@ -24192,7 +24343,12 @@ pub(crate) mod pix_test_support {
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
-        let host_list = HostList {
+        (host_list_of(list, list7), MockListLog { ops, failures })
+    }
+
+    /// A [`HostList`] of a test's own command list, by both interfaces.
+    pub(crate) fn host_list_of(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> HostList {
+        HostList {
             list: crate::barriers::Recorder::new(list, list7),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
@@ -24244,8 +24400,7 @@ pub(crate) mod pix_test_support {
             barrier_marks: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             first_use: Mutex::default(),
-        };
-        (host_list, MockListLog { ops, failures })
+        }
     }
 
     #[test]

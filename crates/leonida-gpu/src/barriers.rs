@@ -111,6 +111,8 @@ mod shared;
 mod zeros;
 pub(crate) use zeros::{pictures, typeless};
 pub(crate) use recorder::{ComputePass, Recorder, Stamped, weight};
+#[cfg(test)]
+pub(crate) use recorder::deferred_tests::MockList;
 use recorder::plain;
 
 // D3D12_BARRIER_SYNC bits.
@@ -1730,6 +1732,15 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.list.barrier(&[wait.global()], &[]);
 }
 
+/// A barrier for everything ([`FULL`]), of the layer's own: what comes behind it starts once all that was recorded and sent
+/// before it is done.
+pub(crate) fn everything(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, for everything): global {}", FULL.text()));
+    list.list.barrier(&[FULL], &[]);
+}
+
 /// Before a copy on the card from a buffer the list's shaders, or those of
 /// lists ahead of it in the submission, may have written, behind the
 /// legacy UAV barrier recorded there: [`Wait::CardCopyBefore`], with
@@ -1921,6 +1932,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.held.clear();
         read.orders_indirect
     })
+}
+
+/// The title's wait between a dispatch that writes what an indirect call is to do and that call, put off in `list` as its
+/// barrier calls are ([`Recorder::owe`]): for another module's test.
+#[cfg(test)]
+pub(crate) fn owe_an_indirect_call_its_wait(list: &HostList) -> Global {
+    let wait = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+    };
+    assert!(wait.orders_indirect());
+    list.list.owe(&[wait], &[]);
+    wait
 }
 
 /// Tells `crate::poolheap::watch` what a call recorded in list `list` says of the

@@ -17,6 +17,7 @@ use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -42,6 +43,29 @@ pub(super) fn with_its_own(device: &ID3D12Device) -> &'static str {
     match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE) }) {
         Ok(()) => "is switched on",
         Err(_) => "stays on",
+    }
+}
+
+/// The bytes of [`thread`]'s stack, where `LEONIDA_WORKER_STACK_MB` says this. None: as many as Rust gives any thread.
+fn stack_of(said: Option<&str>) -> Option<usize> {
+    match said.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(mib) => Some(mib.min(1024) << 20),
+        None => Some(64 << 20),
+    }
+}
+
+/// A thread of ours that pipelines are made on. The driver compiles on the stack of whoever asks it to, and the 2 MiB Rust gives a thread can be too few:
+/// NVIDIA's compiler was seen to go over them on an RTX 5080 (`0xc00000fd` in nvgpucomp64.dll), others report, and then refused all it was given. Of a
+/// larger one Windows only sets the addresses aside; memory goes to what is used of it. (origin: NOTICE.md) The usual engine's variable, with its meaning:
+/// `LEONIDA_WORKER_STACK_MB=<n>`, `0`: Rust's own.
+pub(super) fn thread() -> std::thread::Builder {
+    static STACK: OnceLock<Option<usize>> = OnceLock::new();
+    let stack = *STACK.get_or_init(|| stack_of(std::env::var("LEONIDA_WORKER_STACK_MB").ok().as_deref()));
+    let thread = std::thread::Builder::new();
+    match stack {
+        Some(bytes) => thread.stack_size(bytes),
+        None => thread,
     }
 }
 
@@ -408,25 +432,65 @@ fn its_threads() -> impl Iterator<Item = u32> {
 }
 
 /// Puts the new ones among them aside, if that is asked for ([`super::driver_aside`]).
-pub(super) fn put_aside(placed: &mut Vec<u32>) {
-    super::driver_aside::put(its_threads(), placed);
+pub(super) fn put_aside() {
+    super::driver_aside::put(its_threads());
 }
+
+/// One of them: its number, its name, and the time it took.
+pub(super) type Its = (u32, String, Duration);
 
 /// The time they took.
 pub(super) fn behind() -> Duration {
-    let of = |id| {
-        // SAFETY: a handle for the one question, closed behind it.
-        unsafe {
-            let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).ok()?;
-            let [mut made, mut gone, mut kernel, mut user] = [FILETIME::default(); 4];
-            let asked = GetThreadTimes(thread, &mut made, &mut gone, &mut kernel, &mut user);
-            let _ = CloseHandle(thread);
-            asked.ok()?;
-            let hundreds = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-            Some(Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100))
+    its_threads().filter_map(took).sum()
+}
+
+/// Each of them by itself.
+pub(super) fn each_behind() -> Vec<Its> {
+    let all = leonida_native_loader::Thread::others().into_iter().map(|t| (t.id(), t.name())).filter(|(_, name)| name.starts_with("D3D Background"));
+    all.filter_map(|(id, name)| Some((id, name, took(id)?))).collect()
+}
+
+/// Where finished code is kept on Intel's cards, below the user's `AppData`: by Windows, and by the driver, as far as is known.
+const KEPT: [&str; 3] = [r"Local\D3DSCache", r"Local\Intel\ShaderCache", r"LocalLow\Intel\ShaderCache"];
+
+/// How many files are there, their bytes in all, and how long ago one of them was last written to. (Of all programs of this PC: which are the game's their names do not
+/// say.) `None`: none is there.
+pub(super) fn kept() -> Option<(usize, u64, Duration)> {
+    kept_in(local()?.parent()?)
+}
+
+fn kept_in(app_data: &Path) -> Option<(usize, u64, Duration)> {
+    let mut all: Option<(usize, u64, SystemTime)> = None;
+    let mut folders: Vec<(PathBuf, u32)> = KEPT.iter().map(|folder| (app_data.join(folder), 0)).collect();
+    while let Some((folder, deep)) = folders.pop() {
+        for path in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()) {
+            // (Asked of the file itself: what its folder says of one that is open may be old.)
+            let Ok(is) = std::fs::metadata(&path) else { continue };
+            if is.is_dir() {
+                if deep < 2 {
+                    folders.push((path, deep + 1));
+                }
+                continue;
+            }
+            let (n, bytes, last) = all.unwrap_or((0, 0, UNIX_EPOCH));
+            all = Some((n + 1, bytes + is.len(), last.max(is.modified().unwrap_or(UNIX_EPOCH))));
         }
-    };
-    its_threads().filter_map(of).sum()
+    }
+    all.map(|(n, bytes, last)| (n, bytes, SystemTime::now().duration_since(last).unwrap_or_default()))
+}
+
+/// The time a thread took.
+fn took(id: u32) -> Option<Duration> {
+    // SAFETY: a handle for the one question, closed behind it.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+        let [mut made, mut gone, mut kernel, mut user] = [FILETIME::default(); 4];
+        let asked = GetThreadTimes(thread, &mut made, &mut gone, &mut kernel, &mut user);
+        let _ = CloseHandle(thread);
+        asked.ok()?;
+        let hundreds = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Some(Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100))
+    }
 }
 
 /// Thousandths of a millisecond a second, by the last two looks.
@@ -491,6 +555,19 @@ fn forget_in(local: &Path, names: &[String]) -> u64 {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn a_thread_that_makes_pipelines_has_a_large_stack() {
+        assert_eq!([None, Some("much"), Some("0"), Some(" 8 "), Some("4096")].map(stack_of), [Some(64 << 20), Some(64 << 20), None, Some(8 << 20), Some(1 << 30)]);
+        let room = || {
+            let (mut low, mut high) = (0, 0);
+            // SAFETY: a plain question about this thread, with two numbers for the answer.
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+            high - low
+        };
+        let has = thread().spawn(room).unwrap().join().unwrap();
+        assert!(has >= 64 << 20, "{has:#x}");
+    }
 
     #[test]
     fn what_the_driver_kept_for_one_program_goes_and_nothing_else() {
@@ -621,6 +698,20 @@ mod tests {
         let (enough, nothing) = (Some((Learnt::Enough, 10)), Some((Learnt::Nothing, 1)));
         assert_eq!([None, Some(""), Some("what")].map(of), [[None, enough]; 3]);
         assert_eq!([Some("0"), Some(" 1 "), Some("Enough")].map(of), [[nothing; 2], [None; 2], [enough; 2]]);
+    }
+
+    #[test]
+    fn what_is_kept_for_intels_cards_is_counted_where_windows_and_the_driver_have_it() {
+        let at = std::env::temp_dir().join(format!("leonida-kept-{}", std::process::id()));
+        assert_eq!(kept_in(&at), None);
+        for (file, bytes) in [(r"Local\D3DSCache\5b2c\a.idx", 3), (r"LocalLow\Intel\ShaderCache\b", 40), (r"Local\NVIDIA\DXCache\c", 500), (r"LocalLow\Intel\Other\d", 600)] {
+            let file = at.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, vec![0; bytes]).unwrap();
+        }
+        let kept = kept_in(&at);
+        std::fs::remove_dir_all(&at).unwrap();
+        assert!(matches!(kept, Some((2, 43, since)) if since < Duration::from_secs(60)), "{kept:?}");
     }
 
     #[test]
