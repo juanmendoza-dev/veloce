@@ -17,9 +17,19 @@ use super::leave_out::LeaveOut;
 use super::light;
 use super::pipelines::{KEPT, Made, Pipelines};
 use super::slow::{self, On};
+use super::submit::lock;
+
+/// So many of the pipelines that will never be there are named in every line of the log.
+const NAMED: usize = 3;
 
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
+
+/// Waits up to `most` with `wait`, which says whether the state is there: whether it is by then. One that `failed` never will be, and nobody waits on for
+/// it. (What the driver compiles behind the game is not held back meanwhile: [`super::driver_aside`].)
+fn comes(most: Duration, wait: impl Fn(Duration) -> bool, failed: impl Fn() -> bool) -> bool {
+    super::driver_aside::while_waiting(most, |most| wait(most) || failed()) && !failed()
+}
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
@@ -37,6 +47,8 @@ pub(crate) struct Program {
     light: u8,
     /// One of its programs is among those somebody has left out ([`leave_out`](super::leave_out)).
     unwanted: bool,
+    /// We leave its pixel program out on this card ([`pipelines::on_purpose`](super::pipelines::on_purpose)).
+    on_purpose: bool,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
     /// It adds to what the dispatch right before it has cleared ([`adds_up`]).
@@ -152,6 +164,8 @@ pub(crate) struct Counts {
     /// Draws and dispatches left out because their pipeline was not there yet, and because there never will be one.
     pub(crate) late: AtomicU64,
     pub(crate) without: AtomicU64,
+    /// Those of [`Program::on_purpose`], which are none of the others.
+    on_purpose: AtomicU64,
     waited_us: AtomicU64,
 }
 
@@ -272,7 +286,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, unwanted, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, unwanted, on_purpose: of.pixel.is_some_and(super::pipelines::on_purpose), role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -314,6 +328,10 @@ impl Programs {
         if self.pipelines.want(made) {
             return Some(made);
         }
+        if p.on_purpose {
+            self.counts.on_purpose.fetch_add(1, Relaxed);
+            return None;
+        }
         if let Some(why) = made.failed() {
             self.counts.without.fetch_add(1, Relaxed);
             self.say(why);
@@ -326,10 +344,15 @@ impl Programs {
             self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
             return None;
         }
+        // (The driver refused it for now, and is asked again later: nobody waits for that.)
+        if made.is_put_off() {
+            self.counts.late.fetch_add(1, Relaxed);
+            return None;
+        }
         let began = Instant::now();
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !self.wait.is_zero() && comes(self.wait, |most| made.wait(most).is_some(), || made.failed().is_some() || made.is_put_off());
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        slow::spent(On::Programs, began);
         if !there {
             // (Whoever asks only once would else never hear why.)
             made.failed().inspect(|why| self.say(why));
@@ -339,7 +362,7 @@ impl Programs {
     }
 
     fn say(&self, why: &str) {
-        let mut f = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = lock(&self.failed);
         if f.len() < 40 && !f.iter().any(|w| w == why) {
             tracing::warn!(why, "PC renderer: a pipeline that will not draw");
             f.push(why.to_owned());
@@ -362,10 +385,16 @@ impl Programs {
     pub(crate) fn line(&self) -> String {
         let (c, s) = (&self.counts, self.pipelines.stats());
         let n = |v: &AtomicU64| v.load(Relaxed);
+        let on_purpose = match n(&c.on_purpose) {
+            0 => String::new(),
+            draws => format!(" (and {draws} we leave out on this kind of card on purpose, whose pipelines count as failed)"),
+        };
+        // (A player's log is cut in its middle, where each was told of once.)
+        let never: String = lock(&self.failed).iter().take(NAMED).map(|why| format!("; never made: {}", why.chars().take(160).collect::<String>())).collect();
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms, {} of them were being made ahead; {} root signatures; {}; {} drawn with so far, in all runs{}",
+             {} draws left out until theirs is there, {} for good{on_purpose}; waited {} ms, {} of them were being made ahead, {}; {} root signatures; {}; {} drawn with so far, in all runs{}{never}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -381,6 +410,7 @@ impl Programs {
             n(&c.without),
             n(&c.waited_us) / 1000,
             s.raised,
+            super::driver_aside::line(),
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len),
@@ -392,6 +422,26 @@ impl Programs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A draw that waits is known to whoever keeps the driver's threads aside, and one whose program was refused does not go on waiting.
+    #[test]
+    fn a_draw_waits_where_the_drivers_threads_are_let_go() {
+        let long = Duration::from_secs(20);
+        let (began, asked) = (Instant::now(), std::cell::Cell::new(0));
+        let wait = |most: Duration| {
+            asked.set(asked.get() + 1);
+            std::thread::sleep(most.min(Duration::from_millis(5)));
+            asked.get() == 3
+        };
+        assert!(comes(long, wait, || false) && asked.get() == 3);
+        assert!(super::super::driver_aside::line().contains(" waited longer than 4 ms, and "), "{}", super::super::driver_aside::line());
+        // Refused before, and refused while it waits.
+        assert!(!comes(long, |_| false, || true));
+        asked.set(0);
+        assert!(!comes(long, |_| { asked.set(asked.get() + 1); false }, || asked.get() > 1) && asked.get() == 2);
+        assert!(!comes(Duration::from_millis(30), |most| { std::thread::sleep(most); false }, || false), "it is not there in time");
+        assert!(began.elapsed() < long / 2);
+    }
 
     /// The draws of two mesh programs wait on an RX 7000 alone: all of the plants', and of the cables' shadows the first eight of a list, then one in eight.
     #[test]

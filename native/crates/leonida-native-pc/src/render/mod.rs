@@ -42,7 +42,11 @@ pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
+mod drops;
 mod driver_aside;
+/// Both engines have it.
+#[path = "../../../../../crates/leonida-gpu/src/drivers_own.rs"]
+mod drivers_own;
 mod driver_profile;
 pub(crate) mod created;
 pub mod desc;
@@ -51,7 +55,9 @@ pub(crate) mod dlss;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
+mod asked;
 mod asleep;
+mod behind;
 mod noughts;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
@@ -104,6 +110,7 @@ mod meanwhile;
 mod met;
 mod mirror;
 mod filled;
+mod first_drawn;
 mod mvfg;
 pub(crate) mod noted;
 mod objects;
@@ -129,12 +136,15 @@ mod preload;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
+pub(crate) mod page_file;
 pub(crate) mod promise;
+mod put_off;
 pub(crate) mod queues;
 pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
+mod reserve;
 pub(crate) mod reflex;
 pub(crate) mod records;
 pub(crate) mod renewed;
@@ -151,7 +161,9 @@ pub(crate) mod slow;
 pub(crate) mod smooth;
 pub(crate) mod space;
 mod stale;
+mod standing;
 mod start;
+mod steps;
 mod stock;
 mod stood;
 mod strangers;
@@ -167,12 +179,14 @@ mod unlocker;
 pub mod upscaler;
 mod tokens;
 mod trial;
+mod unbuilt;
 mod unused;
 mod usual;
 mod tick;
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
+mod whose;
 pub(crate) mod xess;
 mod work;
 pub mod woven;
@@ -249,9 +263,9 @@ pub(crate) fn pictures_given_up() -> u64 {
 }
 
 /// How far the card has come with what it was given, for a game that stands still: in which of our lists it is and at which program, and how many
-/// instances for rays had nothing in them.
+/// instances for rays had nothing in them; and what memory Windows was asked for and has not given.
 pub(crate) fn how_far() -> String {
-    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &rays::told()
+    hooks::how_far().unwrap_or_else(|| "the card has been given nothing".into()) + card::where_it_stops() + &stood::told() + &asked::told() + &rays::told()
 }
 
 /// What the game has of the card's memory and what Windows gives it, for the same. (Windows is asked, and may stand as well.)
@@ -335,6 +349,11 @@ pub(crate) fn finds_with_rays() -> bool {
 /// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).
 pub(crate) fn card_busy() -> Option<f32> {
     work::busier(driver_profile::busy(), work::share())
+}
+
+/// Whether anybody measures that. (On Intel's cards nobody does by itself: [`clock::may_be_taken`].)
+pub(crate) fn card_is_measured() -> bool {
+    clock::may_be_taken()
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

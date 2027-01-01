@@ -121,6 +121,11 @@ pub fn last_step(what: &str) {
     leonida_loader::last_steps::said(format_args!("{what}"));
 }
 
+/// Whether drops of rain fall, whoever sees to the weather; none: not known, before [`install`] or on another build of the game.
+pub fn drops_fall() -> Option<bool> {
+    weather::drops_fall()
+}
+
 /// Who sees to the weather.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Weather {
@@ -149,6 +154,8 @@ pub unsafe fn ahead(base: usize) {
 pub unsafe fn install(base: usize, host: Host) {
     let weather = host.weather;
     let _ = HOST.set(host);
+    // SAFETY: by contract.
+    unsafe { crate::weather::drops_fall_at(BUILD, base) };
     if !leonida_core::switch::on_by_default("LEONIDA_USUAL_FIXES") {
         tracing::warn!("the usual engine's fixes of the game are left out (LEONIDA_USUAL_FIXES=0)");
         return;
@@ -179,6 +186,7 @@ pub unsafe fn install(base: usize, host: Host) {
         reset_pass::install,
         broken_halves::install,
         missing_part::install,
+        wheel_contacts::install,
         script_end::install,
         cutscene_question::install,
         many_doors::install,
@@ -192,7 +200,7 @@ pub unsafe fn install(base: usize, host: Host) {
         place(BUILD, base);
     }
     // And from going wrong. (Not `phone_exposure`: the native engine has a correction of its own in that place.)
-    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, light_cache::install, trees::install, tree_reflections::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows, photo_flash::install, script_rate::install, script_repairs::install] {
+    for place in [first_move::install, drawn_beside::install, water_order::install, water_clock::install, street_lamps::install, world_light::install, glass_under_water::install, light_cache::install, trees::install, tree_reflections::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows, photo_flash::install, script_rate::install, script_repairs::install] {
         place(BUILD, base);
     }
     if weather == Weather::Ours {

@@ -14,7 +14,7 @@ use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
 use super::super::{rings, rows_asked};
-use super::super::textures::{Rows, Shape, Tex};
+use super::super::textures::{Rows, Shape, Tex, UNORDERED};
 use super::*;
 
 /// Memory the processor puts the bytes of its own copies into: pieces that go round.
@@ -66,22 +66,30 @@ impl Uploads {
             c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((m, used)) = &mut c.open {
-            let at = used.next_multiple_of(align);
-            if at + bytes <= CHUNK {
-                *used = at + bytes;
-                return Ok((m.clone(), at));
+        let mut made: Option<Arc<Mapped>> = None;
+        loop {
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((m, used)) = &mut c.open {
+                let at = used.next_multiple_of(align);
+                if at + bytes <= CHUNK {
+                    *used = at + bytes;
+                    let m = m.clone();
+                    // (Another list had a new one meanwhile: ours is for the next that wants one.)
+                    c.free.extend(made);
+                    return Ok((m, at));
+                }
             }
+            let Some(next) = made.take().or_else(|| c.free.pop()) else {
+                drop(c);
+                // (Under no lock, as above. It takes the driver a while, and most lists still have room in what is open.)
+                made = Some(Arc::new(Mapped::new(&self.device, CHUNK)?));
+                continue;
+            };
+            if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
+                c.used.push_back((self.frame.load(Relaxed), full));
+            }
+            return Ok((next, 0));
         }
-        let next = match c.free.pop() {
-            Some(m) => m,
-            None => Arc::new(Mapped::new(&self.device, CHUNK)?),
-        };
-        if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((self.frame.load(Relaxed), full));
-        }
-        Ok((next, 0))
     }
 
     pub(super) fn frame(&self) {
@@ -111,6 +119,69 @@ unsafe fn put_rows(from: *const u8, to: *mut u8, row: usize, pitch: usize, count
             (0..count).for_each(|i| std::ptr::copy_nonoverlapping(from.add(i * row), to.add(i * pitch), row));
         }
     }
+}
+
+impl Spot {
+    /// Its size in texels, and how many of them a block has each way.
+    fn size(&self) -> ([u32; 3], u32) {
+        let block = |format: DXGI_FORMAT| if compressed(format.0 as u32) { 4 } else { 1 };
+        if let Some(rows) = &self.rows {
+            let f = &rows.Footprint;
+            return ([f.Width, f.Height, f.Depth], block(f.Format));
+        }
+        // SAFETY: a plain query of a live texture.
+        let desc = unsafe { self.resource.GetDesc() };
+        let level = self.part % u32::from(desc.MipLevels).max(1);
+        let depth = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u32::from(desc.DepthOrArraySize) >> level } else { 1 };
+        ([desc.Width as u32 >> level, desc.Height >> level, depth].map(|n| n.max(1)), block(desc.Format))
+    }
+}
+
+/// `LEONIDA_NATIVE_RENDER_COPY_FIT` (on; `0` off): a copy between textures is cut to what it goes into ([`what_fits`]).
+fn cuts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_COPY_FIT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The part of `cut` (none: all) of something of size `from` that has room in something of size `to` from `at` on; `None`: nothing of it. Sizes are in
+/// texels, each side's with its block: between a compressed texture and a plain one a texel is copied for a block.
+///
+/// The title packs what is painted on a character (tattoos, dirt, badges) into one small texture for every level, and copies the whole of that into each
+/// level, those that are smaller too. The console copies what fits. On a PC such a copy is not allowed, and those levels kept what lay in their memory
+/// before. (origin: NOTICE.md)
+fn what_fits(to: ([u32; 3], u32), at: [u32; 2], from: ([u32; 3], u32), cut: Option<D3D12_BOX>) -> Option<Option<D3D12_BOX>> {
+    let [width, height, depth] = from.0;
+    let asked = cut.unwrap_or(D3D12_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: depth });
+    // (`into`, `of`: the blocks of both sides; there are none in the depth.)
+    let end = |room: u32, at: u32, first: u32, last: u32, [into, of]: [u32; 2]| {
+        let room = room.div_ceil(into).saturating_sub(at / into);
+        (room != 0).then(|| if last.saturating_sub(first).div_ceil(of) <= room { last } else { first + room * of })
+    };
+    let blocks = [to.1, from.1];
+    let right = end(to.0[0], at[0], asked.left, asked.right, blocks)?;
+    let bottom = end(to.0[1], at[1], asked.top, asked.bottom, blocks)?;
+    let back = end(to.0[2], 0, asked.front, asked.back, [1, 1])?;
+    if [right, bottom, back] == [asked.right, asked.bottom, asked.back] { Some(cut) } else { Some(Some(D3D12_BOX { right, bottom, back, ..asked })) }
+}
+
+/// Lists on many threads take room at once: no two get the same bytes, and no more is made than they need.
+#[cfg(test)]
+#[test]
+fn room_for_many_lists_at_once_is_everybodys_own() {
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+    const EACH: u64 = CHUNK / 5;
+    let uploads = Uploads::new(&gpu.device);
+    let mut all: Vec<(Arc<Mapped>, u64)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(|| (0..10).map(|_| uploads.take(EACH, 256).unwrap()).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    all.sort_by_key(|(m, at)| (Arc::as_ptr(m) as usize, *at));
+    assert!(all.iter().all(|(_, at)| at + EACH <= CHUNK && at % 256 == 0));
+    assert!(all.windows(2).all(|w| !Arc::ptr_eq(&w[0].0, &w[1].0) || w[0].1 + EACH <= w[1].1), "two have the same bytes");
+    let c = uploads.chunks.lock().unwrap();
+    // (Each full one has all it can hold; one that was made and not needed waits for the next: at most one of each other thread's.)
+    assert!((80usize.div_ceil(5)..=80 / 4).contains(&(c.used.len() + 1)), "{} full", c.used.len());
+    assert!(c.free.len() < 8 && c.free.iter().all(|f| !all.iter().any(|(m, _)| Arc::ptr_eq(m, f))), "{} beside", c.free.len());
 }
 
 #[cfg(test)]
@@ -297,9 +368,9 @@ impl Recorder {
             let stencil = stencil && of_depth != 0 && matches!(get::<u8>(get::<usize>(of_depth + 8) + 0x3f), 0x14 | 0x76);
             let depth = depth && of_depth != 0;
             let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
-            let targets: Vec<usize> =
-                (0..count).filter(|i| targets_of >> i & 1 != 0).map(|i| ctx!(self, at::TARGETS + 8 * i as usize)).filter(|&v| v != 0).collect();
-            if targets.is_empty() && !depth && !stencil || !self.begin() {
+            let mut targets = [0usize; 8];
+            (0..count).filter(|i| targets_of >> i & 1 != 0).for_each(|i| targets[i as usize] = ctx!(self, at::TARGETS + 8 * i as usize));
+            if targets == [0; 8] && !depth && !stencil || !self.begin() {
                 return;
             }
             self.put(at::WORKED, 1u8);
@@ -316,7 +387,7 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + 0x60 * usize::from(get::<u16>(tracker + 0x80))
             };
-            for view in targets {
+            for view in targets.into_iter().filter(|&v| v != 0) {
                 match self.targets.get(&r.textures, view, false) {
                     Ok((_, t)) => {
                         self.units += COPY;
@@ -720,6 +791,10 @@ impl Recorder {
         unsafe {
             let from_side = self.side(get(from + end::OBJECT), false)?;
             let to_side = self.side(get(to + end::OBJECT), true)?;
+            // (What shaders wrote into it may not be there yet, and the engine does not always say so: see `waits_for_blocks`.)
+            if matches!(&from_side, Side::Ours(t) if t.title.flags & UNORDERED != 0) {
+                self.tracker.memory();
+            }
             let (n_to, n_from) = (get::<u32>(to + end::PART), get::<u32>(from + end::PART));
             let all = n_to == u32::MAX || n_from == u32::MAX;
             if all
@@ -787,6 +862,8 @@ impl Recorder {
                 }
                 let list = self.visit(&sides);
                 for (a, b) in some {
+                    let fits = if whole_only || !cuts() { Some(cut) } else { what_fits(a.size(), [x, y], b.size(), cut) };
+                    let Some(cut) = fits else { continue };
                     // (Rows of the processor's: see [`Self::rows_to`].)
                     let packed = match &from_side {
                         Side::Ours(t) if a.rows.is_some() => Some((t, Some(Range::one(b.part, t.title.mips.max(1), t.title.slices())))),
@@ -1139,5 +1216,89 @@ impl Recorder {
             self.tracker.memory();
             self.worked = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod fitting_tests {
+    use super::*;
+    use crate::render::testgpu::{Gpu, committed};
+
+    fn of(cut: Option<D3D12_BOX>) -> Option<[u32; 6]> {
+        cut.map(|c| [c.left, c.top, c.front, c.right, c.bottom, c.back])
+    }
+
+    #[test]
+    fn a_copy_is_cut_to_what_it_goes_into() {
+        let scratch = ([32, 32, 1], 1);
+        let level = |n: u32| ([n, n, 1], 4);
+        // What fits stays as it was said.
+        assert_eq!(what_fits(level(128), [0, 0], scratch, None).map(of), Some(None));
+        let part = D3D12_BOX { left: 4, top: 0, front: 0, right: 8, bottom: 4, back: 1 };
+        assert_eq!(what_fits(level(16), [0, 0], scratch, Some(part)).map(of), Some(Some([4, 0, 0, 8, 4, 1])));
+        // A texel goes into a block; the last levels are smaller than one.
+        for (size, blocks) in [(64, 16), (16, 4), (8, 2), (4, 1), (2, 1), (1, 1)] {
+            assert_eq!(what_fits(level(size), [0, 0], scratch, None).map(of), Some(Some([0, 0, 0, blocks, blocks, 1])), "{size}");
+        }
+        assert_eq!(what_fits(level(16), [8, 4], scratch, None).map(of), Some(Some([0, 0, 0, 2, 3, 1])));
+        assert_eq!(what_fits(level(16), [16, 0], scratch, None).map(of), None);
+        // The other way round, and with a depth.
+        assert_eq!(what_fits(([4, 2, 1], 1), [0, 0], level(32), None).map(of), Some(Some([0, 0, 0, 16, 8, 1])));
+        assert_eq!(what_fits(([8, 8, 2], 1), [0, 0], ([8, 8, 4], 1), None).map(of), Some(Some([0, 0, 0, 8, 8, 2])));
+    }
+
+    /// The levels of a compressed texture get their blocks from one small texture for all of them, and the driver has nothing against it.
+    #[test]
+    fn the_small_levels_of_a_decoration_get_their_blocks() {
+        let Some(gpu) = Gpu::get() else { return };
+        let texture = |format, size: u32, levels: u16| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: size.into(),
+                Height: size,
+                DepthOrArraySize: 1,
+                MipLevels: levels,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a plain creation.
+            unsafe { gpu.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        const PITCH: u32 = 512;
+        let scratch = texture(DXGI_FORMAT_R32G32B32A32_UINT, 32, 1);
+        let decoration = texture(DXGI_FORMAT_BC7_UNORM, 128, 8);
+        let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(PITCH) * 32, D3D12_RESOURCE_FLAG_NONE);
+        // (Each block says where it lay.)
+        let block = |x: u32, y: u32| [0x40 | x, y, 0x5a5a_0000 | x << 8 | y, 7];
+        let bytes: Vec<u8> = (0..32).flat_map(|y| (0..32).flat_map(move |x| block(x, y))).flat_map(u32::to_le_bytes).collect();
+        gpu.write_buffer(&buffer, 0, &bytes);
+        gpu.copy_rows(&scratch, &buffer, DXGI_FORMAT_R32G32B32A32_UINT, [32, 32], PITCH, true);
+        let from = Spot { resource: scratch, rows: None, part: 0 };
+        for level in 0..8u32 {
+            let to = Spot { resource: decoration.clone(), rows: None, part: level };
+            let cut = what_fits(to.size(), [0, 0], from.size(), None).unwrap();
+            let blocks = (32 >> level).max(1);
+            let texels = blocks * 4;
+            let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_BC7_UNORM, Width: texels, Height: texels, Depth: 1, RowPitch: PITCH },
+            };
+            let back = Spot { resource: buffer.clone(), rows: Some(rows), part: 0 };
+            // SAFETY: textures at home (each list leaves them so), rows inside the buffer; all of it lives until the list has run.
+            gpu.run(|l| unsafe { l.CopyTextureRegion(&to.api(), 0, 0, 0, &from.api(), cut.as_ref().map(std::ptr::from_ref)) });
+            gpu.run(|l| unsafe { l.CopyTextureRegion(&back.api(), 0, 0, 0, &to.api(), None) });
+            let there = gpu.read_buffer(&buffer, 0, u64::from(PITCH) * 32);
+            for (x, y) in (0..blocks).flat_map(|y| (0..blocks).map(move |x| (x, y))) {
+                let at = (y * PITCH + x * 16) as usize;
+                let is: Vec<u8> = block(x, y).into_iter().flat_map(u32::to_le_bytes).collect();
+                assert_eq!(there[at..at + 16], is, "level {level}, block {x} {y}");
+            }
+        }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 }

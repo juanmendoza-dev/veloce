@@ -10,7 +10,7 @@ Goals, in order:
 
 ## Credits and licence
 
-veloce starts from Mandy v2.2.6 and keeps its full history. Nearly all of the code here was written by Mandy's contributors. See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and [Mandy's README](https://github.com/MandyFR/mandy/blob/v2.2.6/README.md).
+veloce started from Mandy v2.2.6, is now on v2.2.7, and keeps Mandy's full history. Nearly all of the code here was written by Mandy's contributors. See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) and [Mandy's README](https://github.com/MandyFR/mandy/blob/v2.2.7/README.md).
 
 GPL-3.0-or-later, see [LICENSE](LICENSE).
 

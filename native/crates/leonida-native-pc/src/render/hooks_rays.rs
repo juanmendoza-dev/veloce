@@ -1,6 +1,6 @@
 //! The engine's functions around structures for rays ([`super::super::rays`]): their memory, their sizes, those of the game's files, and what
 //! builds, copies and unpacks them.
-use super::super::rays::Inputs;
+use super::super::rays::{Inputs, OfFile};
 use super::*;
 
 /// What is known of the engine here.
@@ -32,6 +32,8 @@ pub(super) mod place {
     /// The most of those bytes, and how many of them wait to be given back.
     pub(crate) const BYTES_MOST: usize = 0x842_07F0;
     pub(crate) const BYTES_GOING: usize = 0x842_0800;
+    /// How many structures were left out for want of room so far: one number for each half of the frames, of which the newer is the larger.
+    pub(crate) const LEFT_OUT: usize = 0x840_DB20;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -134,7 +136,10 @@ extern "system" fn bytes_copied(to: usize, from: usize, bytes: usize) -> usize {
     if ours {
         // (The entry forgets where the first one was.)
         listening("a file's structure", |s| {
-            s.r.rays.given_back(from as u64, "copied away");
+            if from != to {
+                s.r.rays.moves(from as u64, to as u64);
+                s.r.rays.file_back(from as u64, "copied away");
+            }
         });
     } else {
         // SAFETY: the engine's own copy.
@@ -163,14 +168,22 @@ impl State {
         let rays = &self.r.rays;
         // SAFETY: the caller's.
         unsafe {
-            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 || rays.holds(get(entry + 0x20)) {
+            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 {
                 return;
             }
-            let record = get::<usize>(entry + 0x28);
+            let (record, had) = (get::<usize>(entry + 0x28), get::<u64>(entry + 0x20));
+            let file = OfFile { record, bytes: get(entry + 0x18) };
+            if rays.holds(had) {
+                if rays.is_of(had, file) {
+                    return;
+                }
+                // (What it had was given back, and may be another structure's by now. Built there it would be missing, or lie over that one.)
+                rays.counts.renewed.fetch_add(1, Relaxed);
+            }
             if record == 0 {
                 self.r.why("a structure of a file without its geometry");
             }
-            let at = if record == 0 || !rays.on() { None } else { rays.take(rays.sizes_of(record + 0x28)[0]) };
+            let at = if record == 0 || !rays.on() { None } else { rays.take_for(rays.sizes_of(record + 0x28)[0], Some(file)) };
             put(entry + 0x20, at.unwrap_or(0));
             if at.is_none() {
                 put(entry + 0x18, 0u64);
@@ -192,6 +205,7 @@ impl State {
                 u64::from(get::<u16>(at(place::MATERIALS_USED))),
                 [get::<u32>(at(place::FILES_NEW)), get::<u32>(at(place::FILES_NEW_MOST))].map(u64::from),
                 [get::<u64>(at(place::BYTES_COUNTED)), most],
+                get::<[u64; 2]>(at(place::LEFT_OUT)).into_iter().max().unwrap_or(0),
             );
         }
     }
@@ -205,7 +219,7 @@ impl State {
             let (count, all) = (get::<u32>(list), get::<usize>(list + 4));
             for one in (0..count as usize).map(|i| all + place::GONE * i) {
                 // (The engine gives back memory of its own itself; a file's belongs to the file.)
-                if get::<u32>(one) & 1 != 0 && self.r.rays.given_back(get(one + 0x10), "its file is gone") {
+                if get::<u32>(one) & 1 != 0 && self.r.rays.file_back(get(one + 0x10), "its file is gone") {
                     put(one + 0x10, 0u64);
                 }
             }

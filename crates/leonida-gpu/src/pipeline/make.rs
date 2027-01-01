@@ -524,6 +524,15 @@ pub(crate) fn nearer_wins(p: &Pending) -> bool {
     })
 }
 
+/// [`nearer_wins`] the other way round: the farther pixel wins.
+pub(crate) fn farther_wins(p: &Pending) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_GREATER_EQUAL};
+    p.graphics_state().is_some_and(|g| {
+        g.depth.DepthEnable.as_bool()
+            && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_GREATER | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+    })
+}
+
 /// Whether the pixel program in `container` draws decorations onto a character's skin or clothes, by the
 /// name the title's compiler left in it: 322 of its programs are `PS_BakeDecorations_*` and 17
 /// `PS_DecorationBlend_*`, over its two consoles, and which of them a player's characters need shows only
@@ -1200,6 +1209,7 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
     if first {
         // (For the report on a lost card, where the card marks the lists: the name its host pipeline gets.)
         crate::stoodin::first_asked(frame, || format!("{:?}", p.shaders));
+        crate::shells::asked_for(frame, p.shaders.iter().map(|s| s.hash.as_str()));
         // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
         // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
         // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).
@@ -3071,9 +3081,20 @@ pub(crate) fn refused_for_a_list(key: &str) -> Arc<Pending> {
 #[cfg(test)]
 pub(crate) fn refused_with_a_depth_test(key: &str, nearer: bool) -> Arc<Pending> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS_EQUAL};
+    refused_with_the_test(key, if nearer { D3D12_COMPARISON_FUNC_LESS_EQUAL } else { D3D12_COMPARISON_FUNC_ALWAYS })
+}
+
+/// [`refused_with_a_depth_test`] whose depth test the farther pixel passes.
+#[cfg(test)]
+pub(crate) fn refused_keeping_the_farther(key: &str) -> Arc<Pending> {
+    refused_with_the_test(key, windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+}
+
+#[cfg(test)]
+fn refused_with_the_test(key: &str, test: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC) -> Arc<Pending> {
     let mut g = GraphicsState::default();
     g.depth.DepthEnable = true.into();
-    g.depth.DepthFunc = if nearer { D3D12_COMPARISON_FUNC_LESS_EQUAL } else { D3D12_COMPARISON_FUNC_ALWAYS };
+    g.depth.DepthFunc = test;
     refused_with(key, Some(Arc::new(g)))
 }
 
@@ -4573,6 +4594,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LEONIDA_LEAVE_OUT");
     }
+    if crate::shells::left_out(shaders.iter().map(|s| s.hash.as_str())) {
+        return Some("new in the lists RTX 50 cards were lost in (LEONIDA_RTX50_SHELLS=1 draws it)");
+    }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LEONIDA_AMD_GLASS_PREPASS=1 keeps it)");
     }
@@ -4619,6 +4643,33 @@ mod tests {
                 assert!(!glass_left_out_on(false, good, asked));
             }
         }
+    }
+
+    /// A draw that asks for a pipeline of the shells is told of where they are left out, and only there.
+    #[test]
+    fn a_draw_left_out_with_the_shells_is_told_of() {
+        use crate::shells::{MESH, Shells, TEST, told};
+        for (shells, said) in [(Shells::AsTheyAre, false), (Shells::LeftOut, true)] {
+            TEST.set(Some(shells));
+            let p = pending("mesh", MESH);
+            p.refuse();
+            assert!(ready(&p).is_none());
+            assert_eq!(told(), said, "{shells:?}");
+        }
+        TEST.set(None);
+    }
+
+    /// The mesh program in the lists RTX 50 cards were lost in: no pipeline is made with it where it is left out, and its sister's is.
+    #[test]
+    fn a_pipeline_of_the_shells_is_not_made_where_they_are_left_out() {
+        use crate::shells::{MESH, Shells, TEST};
+        let of = |mesh: &str| [crate::pipeline::shader_for_test("mesh", mesh), crate::pipeline::shader_for_test("pixel", "a5650efaef2741c6")];
+        for (shells, out) in [(Shells::LeftOut, true), (Shells::WithoutWideProducts, false), (Shells::AsTheyAre, false)] {
+            TEST.set(Some(shells));
+            assert_eq!(left_out(&of(MESH)).is_some_and(|why| why.contains("LEONIDA_RTX50_SHELLS=1")), out, "{shells:?}");
+            assert_eq!(left_out(&of("4e12d1e7c112dfc2")), None, "{shells:?}");
+        }
+        TEST.set(None);
     }
 
     /// The lamp lens prepass is left out on AMD cards alone, unless the switch keeps it.
@@ -6014,6 +6065,20 @@ mod tests {
         assert!(!of(true, D3D12_COMPARISON_FUNC_ALWAYS) && !of(true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
         assert!(!of(false, D3D12_COMPARISON_FUNC_LESS), "no depth test");
         assert!(!nearer_wins(&Pending::new(Vec::new(), None)), "a pipeline of no graphics state");
+    }
+
+    #[test]
+    fn the_farther_pixel_wins_with_greater_or_greater_equal_and_a_depth_test() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |test: bool, func| {
+            let mut g = state(test, true, 0);
+            g.depth.DepthFunc = func;
+            farther_wins(&graphics("p", g))
+        };
+        assert!(of(true, D3D12_COMPARISON_FUNC_GREATER) && of(true, D3D12_COMPARISON_FUNC_GREATER_EQUAL));
+        assert!(!of(true, D3D12_COMPARISON_FUNC_ALWAYS) && !of(true, D3D12_COMPARISON_FUNC_LESS_EQUAL));
+        assert!(!of(false, D3D12_COMPARISON_FUNC_GREATER_EQUAL), "no depth test");
+        assert!(!farther_wins(&Pending::new(Vec::new(), None)), "a pipeline of no graphics state");
     }
 
     /// Depth-tested geometry is drawn into colour targets it writes, with a depth format; a pass with no colour

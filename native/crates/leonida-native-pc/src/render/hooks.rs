@@ -152,6 +152,11 @@ pub(super) fn before_the_loss() -> String {
     STATE.get().map_or_else(String::new, |s| s.lists.before_the_loss())
 }
 
+/// See [`super::behind`].
+pub(super) fn behind_the_noughts() -> Option<String> {
+    STATE.get().map(|s| s.r.behind_the_noughts())
+}
+
 /// See [`Submission::how_far`].
 pub(super) fn how_far() -> Option<String> {
     STATE.get().map(|s| s.lists.how_far())
@@ -379,11 +384,11 @@ fn barriers(b: usize, back: usize) {
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
-    let mut said = Vec::new();
-    // SAFETY: as above.
-    unsafe { waiting(b, &mut said) };
-    if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
-        c.inbox.put(said);
+    match STATE.get().and_then(|s| s.context(b - back)) {
+        // SAFETY: as above.
+        Some(c) => unsafe { c.inbox.put_waiting(b) },
+        // SAFETY: as above. (Nobody hears of them, and they are over all the same.)
+        None => unsafe { waiting(b, &mut Vec::new()) },
     }
 }
 
@@ -818,7 +823,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
     let from = Instant::now();
     let result = original!(O_PAGE, fn(usize, usize, usize) -> u64, ctx, pointer, bytes);
     listening("a page", |s| {
-        s.stock.page(from.elapsed());
+        s.stock.page(super::slow::spent(super::slow::On::Pages, from));
         filled(s, ctx, GRAPHICS_BLOCK, pointer, bytes);
     });
     result
@@ -1109,6 +1114,7 @@ extern "system" fn frame_ends() -> u64 {
             s.beds.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
+        super::first_drawn::frame(s.r.ends.all());
         super::path_tracing::frame(&s.r);
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
@@ -1134,7 +1140,7 @@ extern "system" fn frame_ends() -> u64 {
         if parts.peek().is_some() {
             let began = std::time::Instant::now();
             parts.for_each(|part| s.say(part));
-            super::slow::spent(super::slow::On::Report, began.elapsed());
+            super::slow::spent(super::slow::On::Report, began);
         }
     });
     original!(O_FRAME_END, fn() -> u64,)
@@ -1190,7 +1196,10 @@ impl State {
             18 => other(crate::system::others()),
             19 => other(crate::engine::order::line()),
             20 => other(crate::engine::bones::line()),
-            21 => other(crate::engine::object_room::line()),
+            21 => {
+                other(crate::engine::object_room::line());
+                other(crate::engine::list_room::line());
+            }
             22 => other(super::reflex::line()),
             23 => other(super::lead::line()),
             24 => other(super::tick::line()),

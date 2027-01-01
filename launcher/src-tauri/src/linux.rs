@@ -610,15 +610,28 @@ pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
 const NVIDIA_VKD3D_CONFIG: &str = "single_queue";
 const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
 
+/// Whether vkd3d-proton is to use one queue ([`NVIDIA_VKD3D_CONFIG`]) on `card`: NVIDIA's, and an ASRock BC-250 (two
+/// numbers). Mesa calls the compute queue of that chip broken and leaves it out. The RADV with DirectMesh, which the game
+/// needs there, has it again, for a kernel with fixes of its own, and nothing here can see whether this is one.
+/// vkd3d-proton puts copies on that queue too. Read in their source, not tried on the board.
+fn wants_one_queue(card: &LinuxGpu) -> bool {
+    card.vendor == 0x10de || is_bc_250(card)
+}
+
+/// An ASRock BC-250, by its chip's two numbers.
+pub fn is_bc_250(card: &LinuxGpu) -> bool {
+    matches!((card.vendor, card.device), (0x1002, 0x13fe | 0x143f))
+}
+
 /// What vkd3d-proton needs for the native engine. Its preparation is a process beside the game's and hands it what the card's
 /// compiler made in a file of its own (`pipelines.bin`). Without this vkd3d puts next to nothing in there, 112 bytes to a
 /// pipeline, and leaves it to the driver's cache, where NVIDIA's gives each process that runs a file of its own.
 const NATIVE_VKD3D_CONFIG: &str = "pipeline_library_app_cache";
 
-/// `VKD3D_CONFIG`: what the player has `chosen`, else ours for an `nvidia` card. `native`: the native engine plays;
+/// `VKD3D_CONFIG`: what the player has `chosen`, else ours for a card with `one_queue`. `native`: the native engine plays;
 /// `diagnostic` adds vkd3d-proton's fault report. None: nothing to say.
-fn vkd3d_config(chosen: Option<&str>, nvidia: bool, native: bool, diagnostic: bool) -> Option<String> {
-    let base = chosen.or(nvidia.then_some(NVIDIA_VKD3D_CONFIG));
+fn vkd3d_config(chosen: Option<&str>, one_queue: bool, native: bool, diagnostic: bool) -> Option<String> {
+    let base = chosen.or(one_queue.then_some(NVIDIA_VKD3D_CONFIG));
     let added: Vec<&str> = native.then_some(NATIVE_VKD3D_CONFIG).into_iter().chain(diagnostic.then_some("fault")).collect();
     (base.is_some() || !added.is_empty()).then(|| merge_env_tokens(base, &added, ','))
 }
@@ -825,10 +838,12 @@ pub fn wrap_windows_command(
     if runner.kind == RunnerKind::Umu {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let paths = &config.paths;
+        // (There on a BC-250 alone, and outside the home folder only when XDG_DATA_HOME is.)
+        let driver = crate::bc250::folder().unwrap_or_default();
         let shares = container_shares(
             std::env::var("PRESSURE_VESSEL_FILESYSTEMS_RW").ok().as_deref(),
             home.as_deref(),
-            &[&paths.game_dir, root, &paths.data_dir, &paths.cache_dir, &paths.shader_replace, &prefix],
+            &[&paths.game_dir, root, &paths.data_dir, &paths.cache_dir, &paths.shader_replace, &prefix, &driver],
         );
         if let Some(shares) = shares {
             cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RW", shares);
@@ -837,12 +852,15 @@ pub fn wrap_windows_command(
 
     let gpus = detect_gpus();
     let vkd3d_chosen = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
-    let nvidia = gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de);
-    if let Some(options) = vkd3d_config(vkd3d_chosen.as_deref(), nvidia, crate::native_engine::chosen(config), diagnostic) {
+    let one_queue = gpus.first().is_some_and(wants_one_queue);
+    if let Some(options) = vkd3d_config(vkd3d_chosen.as_deref(), one_queue, crate::native_engine::chosen(config), diagnostic) {
         cmd.env("VKD3D_CONFIG", options);
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
     cmd.envs(card_variables(&gpus, chosen));
+    if let Some(driver) = gpus.first().and_then(|card| crate::bc250::driver(card, chosen)) {
+        cmd.envs(crate::bc250::variables(driver, chosen));
+    }
 
     // Put child in its own process group so stopping the launcher/run terminates Wine/wineserver children cleanly.
     {
@@ -912,6 +930,8 @@ pub struct LinuxGpu {
     pub driver: Option<String>,
     pub driver_id: u64,
     pub has_rt: Option<bool>,
+    /// Whether its driver has `VK_EXT_mesh_shader`; none when nobody said.
+    pub has_mesh: Option<bool>,
     /// Part of the processor: never picked before a card of its own.
     pub integrated: bool,
 }
@@ -957,6 +977,8 @@ struct VulkanDevice {
     is_discrete: bool,
     /// Whether it has `VK_KHR_ray_tracing_pipeline` and `VK_KHR_ray_query`; none when the extensions were not listed.
     has_rt: Option<bool>,
+    /// Whether it has `VK_EXT_mesh_shader`; none likewise.
+    has_mesh: Option<bool>,
     /// Its largest memory of its own, in bytes; 0 when it was not said.
     local_memory: usize,
 }
@@ -982,7 +1004,9 @@ fn parse_vulkaninfo(text: &str) -> Vec<VulkanDevice> {
         }
         let Some(dev) = found.last_mut() else { continue };
         if line.starts_with("Device Extensions:") {
-            dev.has_rt = Some(false);
+            (dev.has_rt, dev.has_mesh) = (Some(false), Some(false));
+        } else if line.starts_with("VK_EXT_mesh_shader ") {
+            dev.has_mesh = Some(true);
         } else if line.starts_with("VK_KHR_ray_tracing_pipeline ") || line.starts_with("VK_KHR_ray_query ") {
             pipeline |= line.starts_with("VK_KHR_ray_tracing_pipeline ");
             query |= line.starts_with("VK_KHR_ray_query ");
@@ -1197,6 +1221,7 @@ fn ask_gpus() -> (bool, Vec<LinuxGpu>) {
             driver: driver.filter(|s| !s.is_empty()),
             driver_id,
             has_rt: vk.and_then(|vk| vk.has_rt),
+            has_mesh: vk.and_then(|vk| vk.has_mesh),
             integrated,
         });
     }
@@ -1217,6 +1242,7 @@ fn ask_gpus() -> (bool, Vec<LinuxGpu>) {
                 driver_id: encode_driver_id(vk.vendor, &vk.driver_version),
                 driver: (!drv.is_empty()).then_some(drv),
                 has_rt: vk.has_rt,
+                has_mesh: vk.has_mesh,
                 integrated: !vk.is_discrete,
             });
         }
@@ -1991,7 +2017,8 @@ VkPhysicalDeviceProperties:
 \tdeviceName        = Intel(R) Arc(tm) B580 Graphics (BMG G21)
 VkPhysicalDeviceVulkan12Properties:
 \tdriverInfo                                           = Mesa 26.3.1-arch3.5
-Device Extensions: count = 3
+Device Extensions: count = 4
+\tVK_EXT_mesh_shader                            : extension revision 1
 \tVK_KHR_ray_query                              : extension revision 1
 \tVK_KHR_ray_tracing_pipeline                   : extension revision 1
 \tVK_KHR_ray_tracing_position_fetch             : extension revision 1
@@ -2027,6 +2054,7 @@ Device Extensions: count = 1
             devices.iter().map(|d| (d.device, d.driver_version.as_str(), d.is_discrete, d.has_rt, d.local_memory)).collect();
         assert_eq!(facts, [(0xe20b, "26.3.1", true, Some(true), 12_733_906_944), (0x4680, "", false, Some(false), 0)]);
         assert_eq!(devices[0].driver_info, "Mesa 26.3.1-arch3.5");
+        assert_eq!([devices[0].has_mesh, devices[1].has_mesh], [Some(true), Some(false)]);
     }
 
     /// The real one of this PC: the card is not asked again, and what is told of it did not change.
@@ -2140,6 +2168,19 @@ Device Extensions: count = 1
 
     fn card(vendor: u32, device: u32, vram_gb: Option<usize>, integrated: bool) -> LinuxGpu {
         LinuxGpu { vendor, device, vram_bytes: vram_gb.map(|gb| gb << 30), integrated, ..LinuxGpu::default() }
+    }
+
+    #[test]
+    fn one_queue_is_for_nvidias_cards_and_a_bc_250() {
+        for (vendor, device) in [(0x10de, 0x2504), (0x1002, 0x13fe), (0x1002, 0x143f)] {
+            assert!(wants_one_queue(&card(vendor, device, None, false)), "{vendor:#06x}:{device:#06x}");
+        }
+        for (vendor, device) in [(0x1002, 0x731f), (0x1002, 0x73bf), (0x1002, 0x7550), (0x1002, 0x163f), (0x1002, 0), (0x8086, 0x13fe)] {
+            assert!(!wants_one_queue(&card(vendor, device, None, false)), "{vendor:#06x}:{device:#06x}");
+        }
+        // Mesa is told nothing else for it, and the player's own word stays.
+        assert!(card_variables(&[card(0x1002, 0x13fe, None, true)], |_| false).is_empty());
+        assert_eq!(vkd3d_config(Some("dxr"), true, false, false).as_deref(), Some("dxr"));
     }
 
     /// A Ryzen desktop: the screen hangs off the Radeon, so `DRI_PRIME=1` ("not the default one") would be the

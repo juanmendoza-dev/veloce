@@ -26,6 +26,7 @@ function fakeStores() {
     },
     hardware: { current: CARD },
     uiScale: { set: record('uiScale') },
+    textures: { now: null },
   } as unknown as Stores
   return { stores, calls }
 }
@@ -41,6 +42,10 @@ describe('commitRow sends a change to the store its source names', () => {
     ['rayTracing', false, ['setValue', 'menu_style.ray_tracing', '0']],
     ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro', CARD]],
     ['workers', '6', ['setLaunch', 'subrenderWorkers', 6]],
+    ['dsCache', '40', ['setLaunch', 'dstorageCacheGb', 40]],
+    ['dsCache', '0', ['setLaunch', 'dstorageCacheGb', 0]],
+    ['dsCache', '', ['setLaunch', 'dstorageCacheGb', null]],
+    ['texturesAhead', 'large', ['setLaunch', 'texturesAhead', 'large']],
     ['streamBudget', null, ['setLaunch', 'streamBudget', null]],
     ['streamBudget', 512, ['setLaunch', 'streamBudget', 512]],
     ['dlssPreset', 'K', ['setLaunch', 'dlssPreset', 'K']],

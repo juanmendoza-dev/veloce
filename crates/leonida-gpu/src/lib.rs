@@ -81,11 +81,13 @@ pub mod slotfree;
 mod show_queue;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
+mod shells;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
 mod d3d12_runtime;
+mod drivers_own;
 mod driverthreads;
 mod driverwork;
 pub mod dlss;
@@ -114,6 +116,7 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 mod fgcar;
+mod firstalone;
 mod mvfg;
 pub mod capture;
 pub mod photo;
@@ -201,6 +204,7 @@ mod longsession;
 mod lostbefore;
 pub mod measured;
 mod low_commit;
+pub mod page_file;
 pub use low_commit::ask as ask_memory_warning;
 #[cfg(windows)]
 pub mod nvprofile;
