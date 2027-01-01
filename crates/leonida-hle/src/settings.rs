@@ -439,6 +439,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        // One of the option's own values, by its text or its number.
+        Target::Field { .. } if s.key == OBJECT_DISTANCE => {
+            parse(s, text.trim()).flatten().map(|i| s.choices[i].value)
+        }
         // The small cull's size, from the title's own up. In the block a 0 leaves nothing out: here it is off.
         Target::Field {
             kind: Kind::F32, ..
@@ -3259,6 +3263,42 @@ mod tests {
         }
         for (value, size) in [("1", 1.0), ("1.5", 1.5), (" 2 ", 2.0), ("4", 4.0)] {
             assert_eq!(small_cull_with(Some(value)), size, "{value}");
+        }
+    }
+
+    /// The object detail distance in the block after the first apply, where the title's own is 1.5, with the
+    /// variable at `value` and `file` in the settings file.
+    fn object_distance_with(value: Option<&str>, file: &[(&str, &str)]) -> f64 {
+        const VAR: &str = "LEONIDA_TEST_OBJECT_DISTANCE";
+        let mut opts = options_with(file);
+        let distance = at(&opts, OBJECT_DISTANCE);
+        let s = Setting {
+            env: Some(VAR),
+            ..*opts[distance].def
+        };
+        if let Some(value) = value {
+            // SAFETY: only the one test below reads or writes this variable.
+            unsafe { std::env::set_var(VAR, value) };
+        }
+        opts[distance].env = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        applied(opts, &[(OBJECT_DISTANCE, 1.5)]).0[0]
+    }
+
+    /// Each of the option's own values goes before the file's; unset or anything else changes nothing.
+    #[test]
+    fn the_object_distance_variable_takes_the_options_values_before_the_files() {
+        let def = SETTINGS.iter().find(|s| s.key == OBJECT_DISTANCE).unwrap();
+        assert_eq!(def.env, Some("LEONIDA_OBJECT_DISTANCE"));
+        let file = [(OBJECT_DISTANCE, "2")];
+        for choice in def.choices {
+            assert_eq!(object_distance_with(Some(choice.text), &file), choice.value, "{}", choice.text);
+        }
+        assert_eq!(object_distance_with(Some(" 0.50 "), &[]), 0.5);
+        for value in [None, Some(""), Some("0"), Some("off"), Some("default"), Some("0.6"), Some("3"), Some("-1"), Some("NaN"), Some("junk")] {
+            assert_eq!(object_distance_with(value, &[]), 1.5, "{value:?}");
+            assert_eq!(object_distance_with(value, &file), 2.0, "{value:?}");
         }
     }
 
