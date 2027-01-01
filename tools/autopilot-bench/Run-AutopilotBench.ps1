@@ -34,6 +34,9 @@ New-Item -ItemType Directory -Force $run | Out-Null
 $mods = Join-Path $run 'mods'
 Copy-Item (Join-Path $repo 'mods\autopilot') (Join-Path $mods 'autopilot') -Recurse
 $modDir = Join-Path $mods 'autopilot'
+# A report the repository's copy had is of an earlier run.
+$report = Join-Path $modDir 'benchmark-report.txt'
+if (Test-Path $report) { Remove-Item $report }
 $json = Join-Path $modDir 'mod.json'
 (Get-Content $json -Raw) -replace '"enabled":\s*false', '"enabled": true' | Set-Content $json -Encoding utf8
 $set = [ordered]@{
@@ -65,7 +68,6 @@ $p = Start-Process -FilePath $leonida -ArgumentList $launch `
 # leonida starts itself again once: the run lasts as long as a leonida of that path does.
 function Running { Get-Process leonida -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Resolve-Path $leonida).Path } }
 Start-Sleep 5
-$report = Join-Path $modDir 'benchmark-report.txt'
 $limit = if ([int]$cfg['max_minutes'] -gt 0) { [int]$cfg['max_minutes'] } else { 30 }
 while ((Running) -and ((Get-Date) - $started).TotalMinutes -lt $limit) { Start-Sleep 5 }
 if (Running) { "stopped after $limit min"; Running | Stop-Process -Force }
