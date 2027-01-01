@@ -1994,21 +1994,36 @@ end
 /// The autopilot's benchmark of `laps` laps on a square of 1000 m: its log, and its report.
 fn autopilot_benchmark(laps: u32, scenario: &str) -> (Vec<String>, String) {
     let code = include_str!("../../../mods/autopilot/main.lua");
-    let dir = folder(&[("autopilot", JSON, &format!("{AUTOPILOT_TITLE}\n{code}\n{scenario}\n"))]);
+    let dir = folder(&[(
+        "autopilot",
+        JSON,
+        &format!("{AUTOPILOT_TITLE}\n{code}\n{scenario}\n"),
+    )]);
     let at = dir.path().join("autopilot");
     let mut circuit = String::from("start 0 0 3 0\n");
-    for (x, y, dx, dy) in [(0, 0, 1, 0), (250, 0, 0, 1), (250, 250, -1, 0), (0, 250, 0, -1)] {
+    for (x, y, dx, dy) in [
+        (0, 0, 1, 0),
+        (250, 0, 0, 1),
+        (250, 250, -1, 0),
+        (0, 250, 0, -1),
+    ] {
         for step in 0..25 {
             circuit += &format!("point {} {} 3\n", x + dx * step * 10, y + dy * step * 10);
         }
     }
     std::fs::write(at.join("circuit.txt"), circuit).unwrap();
-    let config = format!("autopilot_benchmark = true\nbenchmark_laps = {laps}\nbenchmark_exit = true\n");
+    let config =
+        format!("autopilot_benchmark = true\nbenchmark_laps = {laps}\nbenchmark_exit = true\n");
     std::fs::write(at.join("config.txt"), config).unwrap();
     let fake = Fake::new();
     let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
-    assert_eq!(status(&rt, "autopilot"), Status::Running, "{:?}", fake.logs());
+    assert_eq!(
+        status(&rt, "autopilot"),
+        Status::Running,
+        "{:?}",
+        fake.logs()
+    );
     let report = std::fs::read_to_string(at.join("benchmark-report.txt")).unwrap_or_default();
     (fake.of("autopilot"), report)
 }
@@ -2019,7 +2034,10 @@ fn the_autopilot_benchmark_driven_to_the_end_writes_its_laps_and_ends_the_title(
     assert!(log.iter().any(|l| l.starts_with("EXIT")), "{log:?}");
     assert!(report.lines().any(|l| l.starts_with("1 ")), "{report}");
     assert!(report.lines().any(|l| l.starts_with("2 ")), "{report}");
-    assert!(!report.contains("INCOMPLETE") && !report.contains("not finished"), "{report}");
+    assert!(
+        !report.contains("INCOMPLETE") && !report.contains("not finished"),
+        "{report}"
+    );
 }
 
 /// The title takes the player out of the vehicle and far away, as it did 2 km into a lap on 2026-12-31.
@@ -2030,20 +2048,53 @@ fn the_autopilot_benchmark_stopped_by_the_title_says_so_in_its_report_and_ends_t
         "play(1600, function(s) s.seated, s.driven, s.wanted, s.x, s.y = false, false, 2, -3000, -3000 end)",
     );
     assert!(log.iter().any(|l| l.starts_with("EXIT")), "{log:?}");
-    let incomplete = report.lines().find(|l| l.starts_with("# INCOMPLETE")).unwrap_or_else(|| panic!("{report}"));
-    assert!(incomplete.contains("1 of 3 laps") && incomplete.contains("the title moved the player"), "{report}");
+    let incomplete = report
+        .lines()
+        .find(|l| l.starts_with("# INCOMPLETE"))
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(
+        incomplete.contains("1 of 3 laps") && incomplete.contains("the title moved the player"),
+        "{report}"
+    );
     // The lap that was driven, and what there is of the next, which is no lap's line.
     assert!(report.lines().any(|l| l.starts_with("1 ")), "{report}");
     assert!(!report.lines().any(|l| l.starts_with("2 ")), "{report}");
-    assert!(report.lines().any(|l| l.starts_with("# lap 2 not finished: 5")), "{report}");
+    assert!(
+        report
+            .lines()
+            .any(|l| l.starts_with("# lap 2 not finished: 5")),
+        "{report}"
+    );
+    // Where the player was before the benchmark, and what the title was doing at the start and at the stop.
+    assert!(
+        log.iter()
+            .any(|l| l.contains("the player was at 900.0 900.0 3.0")),
+        "{log:?}"
+    );
+    let states: Vec<_> = log
+        .iter()
+        .filter(|l| l.contains("Benchmark state"))
+        .collect();
+    assert_eq!(states.len(), 2, "{log:?}");
+    assert!(
+        states[0].contains("07:05") && states[0].contains("wanted 0"),
+        "{states:?}"
+    );
+    assert!(states[1].contains("wanted 2"), "{states:?}");
 }
 
 /// Out of the vehicle where it stands, before a lap is over: there is a report all the same.
 #[test]
 fn the_autopilot_benchmark_stopped_in_its_first_lap_still_writes_a_report() {
-    let (log, report) = autopilot_benchmark(1, "play(400, function(s) s.seated, s.driven = false, false end)");
+    let (log, report) = autopilot_benchmark(
+        1,
+        "play(400, function(s) s.seated, s.driven = false, false end)",
+    );
     assert!(log.iter().any(|l| l.starts_with("EXIT")), "{log:?}");
-    assert!(report.contains("# INCOMPLETE") && report.contains("0 of 1 laps"), "{report}");
+    assert!(
+        report.contains("# INCOMPLETE") && report.contains("0 of 1 laps"),
+        "{report}"
+    );
     assert!(report.contains("out of the vehicle"), "{report}");
     assert!(report.contains("# lap 1 not finished: "), "{report}");
 }

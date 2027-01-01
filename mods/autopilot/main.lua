@@ -42,6 +42,12 @@ local GET_POSITION_BY_SIDE_OF_ROAD     = 0x737FF61BE90B904E  -- place, side, *pl
 local IS_GAMEPLAY_CAM_RENDERING        = 0xB7CB1BED799F158E  -- -> flag
 local IS_SCREEN_FADED_IN               = 0x0430B50DC8065BD9  -- -> flag
 local IS_PLAYER_SWITCH_IN_PROGRESS     = 0xAD6886E212DF34E0  -- -> flag
+-- What the title is doing to the player while the benchmark drives (see bench_state): all only read.
+local GET_CLOCK_HOURS                  = 0x3D4E6E6637D30DF7  -- -> hours
+local GET_CLOCK_MINUTES                = 0x47DC2440B1E9DDCE  -- -> minutes
+local GET_PLAYER_WANTED_LEVEL          = 0xF6740262543ACD06  -- ped -> stars
+local GET_ENTITY_HEALTH                = 0x158C3F087DC97878  -- entity -> health (0: dead)
+local IS_PLAYER_TELEPORT_ACTIVE        = 0x787C014AF7A11514  -- -> flag
 -- The benchmark's options (no_damages, infinite_fuel, no_npc).
 local SET_ENTITY_INVINCIBLE            = 0x3BD903475A3C78C9  -- entity, flag
 local SET_ENTITY_CAN_BE_DAMAGED        = 0x46F179E0F2F92ADD  -- entity, flag
@@ -544,6 +550,18 @@ local function bench_watch(veh)
   })
 end
 
+-- Every look while the benchmark drives, and once as it stops early: what could take the player off the circuit.
+-- Logged when it changes (see answers).
+local state_said = nil
+local function bench_state()
+  if not me then return end
+  natives("state", {
+    { GET_CLOCK_HOURS }, { GET_CLOCK_MINUTES },
+    { GET_PLAYER_WANTED_LEVEL, me[1], me[2] }, { GET_ENTITY_HEALTH, me[1], me[2] },
+    { IS_GAMEPLAY_CAM_RENDERING }, { IS_SCREEN_FADED_IN }, { IS_PLAYER_SWITCH_IN_PROGRESS }, { IS_PLAYER_TELEPORT_ACTIVE },
+  })
+end
+
 -- Every frame while the benchmark runs (no_npc): the people. The title has no command known that stops it
 -- making them: its densities at 0 lower their number only in part (its own scripts set theirs every frame
 -- too), so what it has made within 150 m of the player (where it makes them: 300 m clears no more) is cleared
@@ -990,6 +1008,10 @@ local function bench_stop(why, done)
   if not bench then return end
   bench_record()
   bench_report(done, why)
+  if not done then
+    state_said = nil
+    bench_state()
+  end
   if bench.protected then bench_options(bench.protected, me, false, bench.protected) end
   if bench.no_npc then bench_population(false) end
   bench = nil
@@ -1005,6 +1027,9 @@ local function bench_start()
   release(false)
   bench = { stage = "spawn", i = 1, t = 0, lap = 1, laps = {}, ms = {} }
   tank, ids = {}, {}   -- searched anew for each benchmark
+  state_said = nil
+  local x, y, z = leonida.player_position()
+  if x then say(string.format("Benchmark: the player was at %.1f %.1f %.1f before it", x, y, z)) end
   spawn = nil
   -- no_npc: the traffic off from now, and the start cleared over 100 m instead of 15 (what is there already).
   local start = circuit.start
@@ -1098,6 +1123,7 @@ local function bench_think()
     bench_stop("Benchmark stopped: out of the vehicle")
     return "Off"
   end
+  bench_state()
   bench_refuel(vehicle)
   bench_watch(vehicle)
   bench_away(bench_sweep_memory() or {})
@@ -1234,6 +1260,17 @@ local function answers()
           end
           natives("fix", { { SET_VEHICLE_FIXED, bench.protected[1], bench.protected[2] } })
         end
+      end
+    elseif what == "state" then
+      -- ("?": the title does not have that native.)
+      local function int(i) return batch[i] and batch[i][1] & 0xFFFFFFFF end
+      local function yes(i) return batch[i] and tostring((batch[i][1] & 0xFF) ~= 0) or "?" end
+      local health = int(4)
+      local state = string.format("wanted %s, dead %s, the game's camera %s, faded in %s, switch %s, teleport %s",
+        int(3) or "?", health and tostring(health == 0) or "?", yes(5), yes(6), yes(7), yes(8))
+      if state ~= state_said then
+        state_said = state
+        say(string.format("Benchmark state: %02d:%02d, health %s, %s", int(1) or 0, int(2) or 0, health or "?", state))
       end
     elseif what == "road" then
       road_found(batch)
