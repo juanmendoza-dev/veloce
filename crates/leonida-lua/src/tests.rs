@@ -1931,6 +1931,123 @@ fn the_autopilot_mod_loads_with_its_page_and_shows_its_indicator_only_when_asked
     assert!(commands < most, "{commands} commands drawn, {most} allowed");
 }
 
+/// What stands in for the title under `mods/autopilot` in [`autopilot_benchmark`]: a clock of 0.1 s a frame and a
+/// player in a vehicle that goes round the circuit at 15 m/s once the drive is asked. `after` metres along it the
+/// scenario's `title(sim)` does what the title would.
+const AUTOPILOT_TITLE: &str = r#"
+local real, sim = leonida, { t = 0, x = 900, y = 900, run = 0, wanted = 0, ticket = 0, done = {}, frame = {} }
+local answer = {
+  [0x6471F11FF69D8A77] = function() return 7, 1 end,                                        -- the player's ped
+  [0xE5D157829F6B52FE] = function() if sim.seated then return 9, 2 end return 0, 0 end,     -- its vehicle
+  [0x61E3F9C208A4F29D] = function() sim.seated, sim.x, sim.y = true, 0, 0 return 0, 0 end,  -- put at the wheel
+  [0x88CE073C0F50DF55] = function() sim.driven = true return 0, 0 end,                      -- the drive
+  [0xB7CB1BED799F158E] = function() return 1, 0 end,                                        -- the game's camera
+  [0x0430B50DC8065BD9] = function() return 1, 0 end,                                        -- faded in
+  [0x81CC3E91BDEEC47A] = function() return real.f32_bits(1.0), 0 end,                       -- the body's health
+  [0x158C3F087DC97878] = function() return 200, 0 end,                                      -- the player's health
+  [0xF6740262543ACD06] = function() return sim.wanted, 0 end,                               -- the wanted level
+  [0x3D4E6E6637D30DF7] = function() return 7, 0 end,                                        -- the clock
+  [0x47DC2440B1E9DDCE] = function() return 5, 0 end,
+}
+leonida = setmetatable({
+  time = function() return sim.t end,
+  on = function(what, f) if what == "frame" then sim.frame[#sim.frame + 1] = f end end,
+  player_position = function() return sim.x, sim.y, 3 end,
+  game = function() return true end,
+  spawned_vehicle = function() return 9, 2 end,
+  exit = function(seconds) sim.exit = true real.log("EXIT", seconds) return true end,
+  natives = function(list)
+    sim.ticket = sim.ticket + 1
+    local out = { id = sim.ticket, scratch = {} }
+    for i, call in ipairs(list) do
+      local f = answer[call[1]]
+      local a, b = 0, 0
+      if f then a, b = f() end
+      out[i] = { a, b, 0, 0 }
+    end
+    sim.done[#sim.done + 1] = out
+    return sim.ticket
+  end,
+  native_results = function()
+    local out = sim.done
+    sim.done = {}
+    return out
+  end,
+}, { __index = real })
+local function play(after, title)
+  while sim.t < 300 and not sim.exit do
+    sim.t = sim.t + 0.1
+    if sim.seated and sim.driven then
+      sim.run = sim.run + 1.5
+      local side, along = (sim.run // 250) % 4, sim.run % 250
+      sim.x = ({ [0] = along, 250, 250 - along, 0 })[side]
+      sim.y = ({ [0] = 0, along, 250, 250 - along })[side]
+      if sim.run >= after then title(sim) end
+    end
+    for _, f in ipairs(sim.frame) do f() end
+  end
+  -- What was asked last is answered on the next frame.
+  for _, f in ipairs(sim.frame) do f() end
+end
+"#;
+
+/// The autopilot's benchmark of `laps` laps on a square of 1000 m: its log, and its report.
+fn autopilot_benchmark(laps: u32, scenario: &str) -> (Vec<String>, String) {
+    let code = include_str!("../../../mods/autopilot/main.lua");
+    let dir = folder(&[("autopilot", JSON, &format!("{AUTOPILOT_TITLE}\n{code}\n{scenario}\n"))]);
+    let at = dir.path().join("autopilot");
+    let mut circuit = String::from("start 0 0 3 0\n");
+    for (x, y, dx, dy) in [(0, 0, 1, 0), (250, 0, 0, 1), (250, 250, -1, 0), (0, 250, 0, -1)] {
+        for step in 0..25 {
+            circuit += &format!("point {} {} 3\n", x + dx * step * 10, y + dy * step * 10);
+        }
+    }
+    std::fs::write(at.join("circuit.txt"), circuit).unwrap();
+    let config = format!("autopilot_benchmark = true\nbenchmark_laps = {laps}\nbenchmark_exit = true\n");
+    std::fs::write(at.join("config.txt"), config).unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    assert_eq!(status(&rt, "autopilot"), Status::Running, "{:?}", fake.logs());
+    let report = std::fs::read_to_string(at.join("benchmark-report.txt")).unwrap_or_default();
+    (fake.of("autopilot"), report)
+}
+
+#[test]
+fn the_autopilot_benchmark_driven_to_the_end_writes_its_laps_and_ends_the_title() {
+    let (log, report) = autopilot_benchmark(2, "play(1e9)");
+    assert!(log.iter().any(|l| l.starts_with("EXIT")), "{log:?}");
+    assert!(report.lines().any(|l| l.starts_with("1 ")), "{report}");
+    assert!(report.lines().any(|l| l.starts_with("2 ")), "{report}");
+    assert!(!report.contains("INCOMPLETE") && !report.contains("not finished"), "{report}");
+}
+
+/// The title takes the player out of the vehicle and far away, as it did 2 km into a lap on 2026-12-31.
+#[test]
+fn the_autopilot_benchmark_stopped_by_the_title_says_so_in_its_report_and_ends_the_title() {
+    let (log, report) = autopilot_benchmark(
+        3,
+        "play(1600, function(s) s.seated, s.driven, s.wanted, s.x, s.y = false, false, 2, -3000, -3000 end)",
+    );
+    assert!(log.iter().any(|l| l.starts_with("EXIT")), "{log:?}");
+    let incomplete = report.lines().find(|l| l.starts_with("# INCOMPLETE")).unwrap_or_else(|| panic!("{report}"));
+    assert!(incomplete.contains("1 of 3 laps") && incomplete.contains("the title moved the player"), "{report}");
+    // The lap that was driven, and what there is of the next, which is no lap's line.
+    assert!(report.lines().any(|l| l.starts_with("1 ")), "{report}");
+    assert!(!report.lines().any(|l| l.starts_with("2 ")), "{report}");
+    assert!(report.lines().any(|l| l.starts_with("# lap 2 not finished: 5")), "{report}");
+}
+
+/// Out of the vehicle where it stands, before a lap is over: there is a report all the same.
+#[test]
+fn the_autopilot_benchmark_stopped_in_its_first_lap_still_writes_a_report() {
+    let (log, report) = autopilot_benchmark(1, "play(400, function(s) s.seated, s.driven = false, false end)");
+    assert!(log.iter().any(|l| l.starts_with("EXIT")), "{log:?}");
+    assert!(report.contains("# INCOMPLETE") && report.contains("0 of 1 laps"), "{report}");
+    assert!(report.contains("out of the vehicle"), "{report}");
+    assert!(report.contains("# lap 1 not finished: "), "{report}");
+}
+
 /// F7 is the runtime's first-person view: the built-in autopilot takes no key as shipped and names none, or one press
 /// did both. A player's own copy of its folder takes the one its config.txt names.
 #[test]
