@@ -56,7 +56,10 @@ $env:LEONIDA_MODS = $mods
 $log = Join-Path $run 'leonida.log'
 $started = Get-Date
 "benchmark: $($cfg['laps']) lap(s), $($cfg['vehicle']), log in $log"
-$p = Start-Process -FilePath $leonida -ArgumentList @('run', "`"$game`"", '--execute', '--', '-skipToIIS') `
+$launch = @('run', "`"$game`"", '--execute')
+if ($cfg['console']) { $launch += '--console', $cfg['console'] }
+$launch += '--', '-skipToIIS'
+$p = Start-Process -FilePath $leonida -ArgumentList $launch `
     -WorkingDirectory (Split-Path $leonida) -NoNewWindow -PassThru `
     -RedirectStandardOutput "$log.out" -RedirectStandardError $log
 # leonida starts itself again once: the run lasts as long as a leonida of that path does.
